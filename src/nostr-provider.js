@@ -154,7 +154,9 @@
   async function sendMessageToExtension (message, timeoutMs = 180000) {
     return new Promise((resolve, reject) => {
       // Create custom event to communicate with content script
-      const eventId = Math.random().toString(36).substring(7);
+      const eventId = typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
       let timer = null;
       const handler = (event) => {

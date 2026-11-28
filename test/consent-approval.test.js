@@ -43,9 +43,12 @@ function makeArea (store) {
 const stores = { local: {}, session: {} };
 const windowsCreated = [];
 const captured = { onMessage: null };
+const EXT_ID = 'podkeyconsenttestid';
+const APPROVE_UI_SENDER = { id: EXT_ID, url: `chrome-extension://${EXT_ID}/popup/approve.html` };
 
 global.chrome = {
   runtime: {
+    id: EXT_ID,
     onInstalled: { addListener: () => {} },
     onMessage: { addListener: (fn) => { captured.onMessage = fn; } },
     lastError: null
@@ -76,8 +79,8 @@ const onMessage = captured.onMessage;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Send a message to the background and return a promise of sendResponse(). */
-function send (message) {
-  return new Promise((resolve) => { onMessage(message, {}, resolve); });
+function send (message, sender = {}) {
+  return new Promise((resolve) => { onMessage(message, sender, resolve); });
 }
 
 /** Read the requestId out of the most recently opened approval popup URL. */
@@ -88,8 +91,8 @@ function lastRequestId () {
 }
 
 /** Resolve a pending prompt by sending the popup's APPROVE_SIGNING message. */
-function respond (requestId, approved) {
-  onMessage({ type: 'APPROVE_SIGNING', requestId, approved }, {}, () => {});
+function respond (requestId, approved, sender = APPROVE_UI_SENDER) {
+  onMessage({ type: 'APPROVE_SIGNING', requestId, approved }, sender, () => {});
 }
 
 const SOLID_EVENT = { kind: 27235, created_at: 1700000000, tags: [['u', 'https://pod.test/']], content: '' };
@@ -242,5 +245,30 @@ describe('trusted-origin auto-path (general signer)', () => {
     const second = await send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: 'https://new.test' });
     assert.equal(windowsCreated.length, 1, 'origin became trusted; no second popup');
     assert.equal(second.kind, 1);
+  });
+
+  it('uses sender origin over spoofed message.origin for GET_PUBLIC_KEY and SIGN_EVENT', async () => {
+    await addTrustedOrigin('https://trusted.test');
+    // Content script reports real host https://evil.test while claiming trusted.test
+    const evilSender = { id: EXT_ID, url: 'https://evil.test/page', origin: 'https://evil.test', tab: { id: 4 } };
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://trusted.test' }, evilSender);
+    await flush();
+    assert.equal(windowsCreated.length, 1, 'spoofed origin must not bypass consent prompt');
+    const params = new URL('https://x/' + windowsCreated[0].url).searchParams;
+    assert.equal(params.get('origin'), 'https://evil.test');
+    respond(params.get('id'), false);
+    assert.deepEqual(await pending, { error: 'User denied permission' });
+  });
+
+  it('ignores APPROVE_SIGNING sent from a web content script', async () => {
+    const evilSender = { id: EXT_ID, url: 'https://evil.test/page', origin: 'https://evil.test', tab: { id: 4 } };
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://evil.test' }, evilSender);
+    await flush();
+    const id = lastRequestId();
+    // Web content script attempts to self-approve — must be ignored
+    respond(id, true, evilSender);
+    // Still pending; legitimate extension UI denial settles it
+    respond(id, false, APPROVE_UI_SENDER);
+    assert.deepEqual(await pending, { error: 'User denied permission' });
   });
 });

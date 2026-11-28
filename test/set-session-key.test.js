@@ -42,6 +42,7 @@ function makeArea (store) {
 
 const stores = { local: {}, session: {} };
 const captured = { onMessage: null };
+const badgeState = { text: null, title: null };
 
 const EXT_ID = 'podkeytestextensionid';
 global.chrome = {
@@ -50,6 +51,11 @@ global.chrome = {
     onInstalled: { addListener: () => {} },
     onMessage: { addListener: (fn) => { captured.onMessage = fn; } },
     lastError: null
+  },
+  action: {
+    setBadgeText: async ({ text }) => { badgeState.text = text; },
+    setBadgeBackgroundColor: async () => {},
+    setTitle: async ({ title }) => { badgeState.title = title; }
   },
   windows: {
     create: () => Promise.resolve({ id: 1 })
@@ -152,5 +158,22 @@ describe('SET_SESSION_KEY contract', () => {
     assert.equal(response.state, 'locked');
     assert.equal(response.publicKey, 'b'.repeat(64));
     assert.equal(stores.local.podkey_public_key, 'b'.repeat(64));
+  });
+
+  it('rejects removed NIP44_GET_CONVERSATION_KEY handler as unknown', async () => {
+    const response = await send({ type: 'NIP44_GET_CONVERSATION_KEY', pubkey: 'a'.repeat(64) });
+    assert.match(response.error, /Unknown message type/);
+  });
+
+  it('updates toolbar action badge on unlock and lock', async () => {
+    const { privateKey } = await generateKeypair();
+    stores.local.podkey_vault = { v: 1, kdf: 'scrypt' };
+    await send({ type: 'SET_SESSION_KEY', privateKey });
+    assert.equal(badgeState.text, '');
+    assert.match(badgeState.title, /Unlocked/);
+
+    await send({ type: 'LOCK_VAULT' });
+    assert.equal(badgeState.text, 'LOCK');
+    assert.match(badgeState.title, /Locked/);
   });
 });
