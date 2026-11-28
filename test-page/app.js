@@ -7,8 +7,6 @@
  * messages may contain arbitrary strings.
  */
 
-let logCount = 0;
-
 const els = {};
 function $(id) {
   return (els[id] ||= document.getElementById(id));
@@ -35,7 +33,6 @@ function log(message, type = 'info') {
   entry.appendChild(messageSpan);
   logEl.insertBefore(entry, logEl.firstChild);
 
-  logCount++;
   while (logEl.children.length > 100) {
     logEl.removeChild(logEl.lastChild);
   }
@@ -43,7 +40,6 @@ function log(message, type = 'info') {
 
 function clearLog() {
   $('eventLog').replaceChildren();
-  logCount = 0;
   log('Log cleared', 'info');
 }
 
