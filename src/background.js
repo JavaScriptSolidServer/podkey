@@ -20,12 +20,18 @@ import {
   addTrustedOrigin,
   removeTrustedOrigin,
   getTrustedOrigins,
-  getAutoSign
+  getAutoSign,
+  getDisabledOrigins,
+  setOriginDisabled,
+  hasLegacyPlaintextKey,
+  getLegacyPlaintextKey,
+  removeLegacyPlaintextKey
 } from './storage.js';
-import { createVault, unlockVault, hasVault } from './vault.js';
+import { syncContentScripts } from './content-scripts.js';
+import { load as loadSidestrSettings } from './sidestr/settings.js';
+import { createVault, unlockVault, hasVault, wipeVault } from './vault.js';
 import { normalizeSecretKeyToHex } from './keyformat.js';
 import { buildEventPreviewPayload } from './event-preview.js';
-import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 
 // Set DEBUG=true to emit verbose diagnostics. Off by default so the extension
@@ -60,6 +66,43 @@ async function updateActionBadge () {
   }
 }
 
+// Keep the vault and passkey records out of content scripts: the default access
+// level lets them read chrome.storage.local. Re-applied on every start because
+// the setting does not outlive the worker. (Guarded: absent in older Chrome and in tests.)
+try {
+  chrome.storage?.local?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
+} catch {
+  // Non-fatal: the records stay protected by the vault's encryption.
+}
+
+// How long the key may sit unused before Podkey locks itself.
+const IDLE_ALARM = 'podkey-idle';
+const IDLE_MINUTES = 30;
+
+function armIdleTimer () {
+  try { chrome.alarms?.create?.(IDLE_ALARM, { delayInMinutes: IDLE_MINUTES }); } catch { /* best effort */ }
+}
+
+function disarmIdleTimer () {
+  try { chrome.alarms?.clear?.(IDLE_ALARM); } catch { /* best effort */ }
+}
+
+/** The key, for use: reading it counts as use, which restarts the inactivity timer. */
+async function useKeypair () {
+  const keypair = await getKeypair();
+  if (keypair) armIdleTimer();
+  return keypair;
+}
+
+// Register the content scripts again with the sites that are switched off excluded.
+async function syncScripts () {
+  try {
+    await syncContentScripts(Object.keys(await getDisabledOrigins()));
+  } catch (e) {
+    console.error('[Podkey] Could not update content scripts:', e);
+  }
+}
+
 // Initialize extension
 chrome.runtime.onInstalled.addListener(async () => {
   console.log('[Podkey] Extension installed');
@@ -72,17 +115,34 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 
   await clearSolidHostTrust();
+  await syncScripts();
   await updateActionBadge();
 });
 
-chrome.runtime.onStartup?.addListener(() => { updateActionBadge(); });
+chrome.runtime.onStartup?.addListener(() => { syncScripts(); updateActionBadge(); });
 chrome.storage?.onChanged?.addListener((changes, area) => {
   if ((area === 'session' && 'podkey_private_key' in changes) ||
       (area === 'local' && ('podkey_vault' in changes || 'podkey_passkey' in changes))) {
     updateActionBadge();
   }
+  // however the key goes (lock, idle, another window), a prompt open for it is a no
+  if (area === 'session' && 'podkey_private_key' in changes && !changes.podkey_private_key.newValue) {
+    disarmIdleTimer();
+    denyAllPending();
+  }
+  if (area === 'local' && 'podkey_disabled_origins' in changes) syncScripts();
+  if ((area === 'session' && 'podkey_private_key' in changes) ||
+      (area === 'local' && ['podkey_trusted_origins', 'podkey_auto_sign', 'podkey_disabled_origins', 'podkey_sidestr', 'podkey_sidestr_signers']
+        .some((k) => k in changes))) {
+    pushPageStates();
+  }
 });
 updateActionBadge();
+
+// Lock the moment the screen locks, and after 30 minutes without the key being used.
+chrome.idle?.onStateChanged?.addListener((state) => { if (state === 'locked') lockNow(); });
+chrome.alarms?.onAlarm?.addListener((alarm) => { if (alarm.name === IDLE_ALARM) lockNow(); });
+chrome.tabs?.onRemoved?.addListener((tabId) => { pageStates.delete(tabId); });
 
 // Up to 0.0.11, signing in to a well-known Solid host also added it to Trusted
 // sites, which let pages on that host use the key. Those entries cannot be told
@@ -98,63 +158,55 @@ async function clearSolidHostTrust () {
   await chrome.storage.local.set({ [SOLID_TRUST_CLEARED]: true });
 }
 
-// Pending signing approval entries: requestId -> { resolve, windowId }
+// Pending signing approval entries: requestId -> { resolve, windowId, origin }
 const pendingApprovals = new Map();
 
 // Handle messages from content scripts and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Handle signing approval responses from the approve popup (extension UI only)
-  if (message.type === 'APPROVE_SIGNING') {
-    if (!isExtensionUiSender(sender)) return;
-    const entry = pendingApprovals.get(message.requestId);
-    if (entry) {
-      pendingApprovals.delete(message.requestId);
-      const approved = message.approved === true;
-      // Backward-compatible default: if trust is omitted, approving trusts the origin.
-      const trust = approved && message.trust !== false;
-      entry.resolve({ approved, trust });
-    }
-    return; // synchronous, no sendResponse needed
-  }
-
   handleMessage(message, sender)
     .then(result => {
       // Never log `result`: it may be a public key, signed event, or
       // Authorization header (token). Log only the message type under DEBUG.
-      if (DEBUG) console.log('[Podkey] Message handled:', message.type);
+      if (DEBUG) console.log('[Podkey] Message handled:', message?.type);
       sendResponse(result);
     })
     .catch(error => {
       // A refused spend is an answer, not a fault: only log the unexpected.
-      if (!error?.code) console.error('[Podkey] Error handling message:', message.type, error);
+      if (!error?.code) console.error('[Podkey] Error handling message:', message?.type, error);
       sendResponse({ error: error.message, ...(typeof error?.code === 'string' ? { code: error.code } : {}) });
     });
 
   return true; // Async response
 });
 
-/**
- * Handle incoming messages
- */
-// Key-material operations are only ever initiated by extension UI (the action
-// popup, or the dedicated ceremony window opened via chrome.windows.create),
-// never on behalf of a page. The content-script whitelist in injected.js
-// already keeps pages away from these, but that guarantee lives in one Set in
-// another file — so reject them here too unless the sender is one of our own
-// extension pages.
+// Every message type is one of two classes, and a type in neither is refused.
+//
+// Extension UI: key-material, settings and approval messages, only ever sent
+// by our own pages (the action popup, the approve and spend windows, the
+// passkey ceremony window). The content-script allowlist in injected.js already
+// keeps pages away from these, but that guarantee lives in one Set in another
+// file, so they are refused here too unless the sender is one of our own pages.
 //
 // The discriminator is the sender's extension origin, NOT sender.tab: the
 // ceremony window is a real browser tab, so a sender.tab check would wrongly
 // reject the very passkey flow these types exist for. A content script instead
-// reports the web page's URL/origin, so an chrome-extension://<own-id> prefix
+// reports the web page's URL/origin, so a chrome-extension://<own-id> prefix
 // cleanly separates trusted extension UI from page-injected content.
-const EXTENSION_UI_ONLY_TYPES = new Set([
+const EXTENSION_UI_TYPES = new Set([
   'GENERATE_KEYPAIR',
   'IMPORT_KEYPAIR',
   'UNLOCK_VAULT',
   'LOCK_VAULT',
   'SET_SESSION_KEY',
   'GET_KEYPAIR_STATUS',
+  'VERIFY_PASSPHRASE',
+  'SEAL_LEGACY_KEY',
+  'SET_SITE_DISABLED',
+  'SET_SITE_TRUSTED',
+  'GET_SITE_STATE',
+  // the approve window's side of a prompt
+  'APPROVE_SIGNING',
+  'APPROVAL_KEEPALIVE',
   // the sidestr spend window's side of a spend (src/sidestr/spends.js)
   'SIDESTR_REQUEST',
   'SIDESTR_SIGN_DIGESTS',
@@ -174,11 +226,14 @@ function isExtensionUiSender (sender) {
 // What a page may ask for through the content script. Each is answered for the
 // page Chrome says sent it.
 const PAGE_TYPES = new Set([
+  'PAGE_HELLO',
   'GET_PUBLIC_KEY',
   'SIGN_EVENT',
   'NIP44_ENCRYPT',
   'NIP44_DECRYPT',
-  'SIDESTR_SIGN_TRANSACTION'
+  'SIDESTR_SIGN_TRANSACTION',
+  'CREATE_NIP98_AUTH_HEADER',
+  'NIP98_NOTICE'
 ]);
 
 // The page behind a request is the one Chrome reports for the sending frame,
@@ -191,21 +246,37 @@ function senderOrigin (sender) {
   return /^https?:\/\//.test(sender.origin || '') ? sender.origin : null;
 }
 
+// A page the person has switched Podkey off for is answered exactly as a page
+// Podkey cannot answer (a sub-frame, an opaque origin): no origin at all.
+async function pageOrigin (sender) {
+  const origin = senderOrigin(sender);
+  if (!origin) return null;
+  return Object.hasOwn(await getDisabledOrigins(), origin) ? null : origin;
+}
+
 async function handleMessage (message, sender) {
-  const { type } = message;
+  const type = message?.type;
 
   if (DEBUG) console.log('[Podkey] Message received:', type);
 
-  if (EXTENSION_UI_ONLY_TYPES.has(type) && !isExtensionUiSender(sender)) {
+  const isPage = PAGE_TYPES.has(type);
+  if (!isPage && !EXTENSION_UI_TYPES.has(type)) {
+    throw new Error(`Unknown message type: ${type}`);
+  }
+  if (!isPage && !isExtensionUiSender(sender)) {
     throw new Error(`${type} is not allowed from web content`);
   }
 
-  const origin = senderOrigin(sender);
-  if (PAGE_TYPES.has(type) && !origin) {
+  const origin = isPage ? await pageOrigin(sender) : null;
+  // The NIP-98 messages answer an unanswerable page with nothing rather than an error.
+  if (isPage && !origin && !NIP98_TYPES.has(type) && type !== 'PAGE_HELLO') {
     throw new Error('Podkey only answers the top-level page of an http(s) site');
   }
 
   switch (type) {
+    case 'PAGE_HELLO':
+      return await handlePageHello(origin, sender);
+
     case 'GET_PUBLIC_KEY':
       return await handleGetPublicKey(origin, sender);
 
@@ -222,13 +293,57 @@ async function handleMessage (message, sender) {
       return await handleUnlockVault(message.passphrase);
 
     case 'LOCK_VAULT':
-      return await handleLockVault();
+      await lockNow();
+      return { ok: true };
 
     case 'GET_KEYPAIR_STATUS':
       return await handleGetKeypairStatus();
 
     case 'SET_SESSION_KEY':
       return await handleSetSessionKey(message.privateKey);
+
+    case 'VERIFY_PASSPHRASE':
+      return await handleVerifyPassphrase(message.passphrase);
+
+    case 'SEAL_LEGACY_KEY':
+      return await handleSealLegacyKey(message.passphrase);
+
+    case 'SET_SITE_DISABLED': {
+      const site = webOrigin(message.origin);
+      await setOriginDisabled(site, message.disabled === true);
+      await syncScripts();
+      await pushPageStates();
+      return { ok: true };
+    }
+
+    case 'SET_SITE_TRUSTED': {
+      const site = webOrigin(message.origin);
+      if (message.trusted === true) await addTrustedOrigin(site);
+      else await removeTrustedOrigin(site);
+      await pushPageStates();
+      return { ok: true };
+    }
+
+    case 'GET_SITE_STATE': {
+      const site = webOrigin(message.origin);
+      const [disabled, trusted] = await Promise.all([getDisabledOrigins(), getTrustedOrigins()]);
+      return { disabled: Object.hasOwn(disabled, site), trusted: Object.hasOwn(trusted, site) };
+    }
+
+    case 'APPROVE_SIGNING': {
+      const entry = pendingApprovals.get(message.requestId);
+      if (entry) {
+        pendingApprovals.delete(message.requestId);
+        const approved = message.approved === true;
+        // Only an explicit `trust: true` trusts the site: a missing field is "once".
+        entry.resolve({ approved, trust: approved && message.trust === true });
+      }
+      return { ok: true };
+    }
+
+    case 'APPROVAL_KEEPALIVE':
+      // the approve window pings while it is open, so the worker outlives a slow decision
+      return { ok: pendingApprovals.has(message.requestId) };
 
     case 'NIP44_ENCRYPT':
       return await handleNip44Encrypt(message.pubkey, message.plaintext, origin);
@@ -237,7 +352,7 @@ async function handleMessage (message, sender) {
       return await handleNip44Decrypt(message.pubkey, message.ciphertext, origin);
 
     case 'SIDESTR_SIGN_TRANSACTION':
-      return await spends.request({ chain: message.chain, tx: message.tx }, origin);
+      return await runExclusive(origin, () => spends.request({ chain: message.chain, tx: message.tx }, origin));
 
     case 'SIDESTR_REQUEST':
       return spends.describe(message.id);
@@ -258,14 +373,147 @@ async function handleMessage (message, sender) {
         origin,
         message.url,
         message.method,
-        message.body,
+        message.hasBody === true,
         message.bodyHash
       );
+
+    case 'NIP98_NOTICE':
+      await handleNip98Notice(origin, message.targetOrigin);
+      return null;
 
     default:
       throw new Error(`Unknown message type: ${type}`);
   }
 }
+
+const NIP98_TYPES = new Set(['CREATE_NIP98_AUTH_HEADER', 'NIP98_NOTICE']);
+
+// The origin of an http(s) address from the popup, in the form Chrome reports it.
+function webOrigin (value) {
+  let url;
+  try { url = new URL(String(value)); } catch { throw new Error('Not a web address'); }
+  if (!/^https?:$/.test(url.protocol)) throw new Error('Not a web address');
+  return url.origin;
+}
+
+/**
+ * What the page's bridge needs to know, for one origin. A page that is not
+ * trusted gets nip98 false whatever else is true, so it learns nothing about
+ * the lock state, the auto-sign setting or the trusted list.
+ */
+async function computePageState (origin) {
+  const [hasKey, autoSign, trusted, disabled, sidestr] = await Promise.all([
+    hasKeypair(), getAutoSign(), getTrustedOrigins(), getDisabledOrigins(), loadSidestrSettings(chrome.storage.local)
+  ]);
+  if (!origin || Object.hasOwn(disabled, origin)) return { nip98: false, sidestr: false };
+  return { nip98: hasKey && autoSign && Object.hasOwn(trusted, origin), sidestr: sidestr.enabled };
+}
+
+// tabId -> { origin, key }: the state each tab's page was last given, so a push
+// goes only to a page whose answer changed. A page that is told nothing new
+// cannot time when the person locks or unlocks.
+const pageStates = new Map();
+
+async function handlePageHello (origin, sender) {
+  const state = await computePageState(origin);
+  if (origin && sender?.tab?.id != null) {
+    pageStates.set(sender.tab.id, { origin, key: JSON.stringify(state) });
+  }
+  return state;
+}
+
+let pushing = null;
+let pushAgain = false;
+
+/** Tell every open page whose state changed (coalescing overlapping requests). */
+function pushPageStates () {
+  if (!chrome.tabs?.query) return Promise.resolve();
+  if (pushing) {
+    pushAgain = true;
+    return pushing;
+  }
+  pushing = (async () => {
+    do {
+      pushAgain = false;
+      await pushPageStatesOnce();
+    } while (pushAgain);
+  })().catch(() => {}).finally(() => { pushing = null; });
+  return pushing;
+}
+
+async function pushPageStatesOnce () {
+  let tabs;
+  try { tabs = await chrome.tabs.query({}); } catch { return; }
+  for (const tab of tabs ?? []) {
+    if (tab.id == null || !/^https?:\/\//.test(tab.url || '')) continue;
+    const origin = new URL(tab.url).origin;
+    const state = await computePageState(origin);
+    const key = JSON.stringify(state);
+    const known = pageStates.get(tab.id);
+    // A page this worker has not met (it restarted since) is told only good news:
+    // it may be holding "nip98 true" it can no longer use, never the reverse.
+    if (known?.origin === origin ? known.key === key : !state.nip98) continue;
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: 'PAGE_STATE', ...state }, { frameId: 0 });
+      pageStates.set(tab.id, { origin, key });
+    } catch {
+      // The tab has no bridge (a page Podkey is switched off for, or still loading).
+    }
+  }
+}
+
+/**
+ * Lock: drop the in-memory key, keep the encrypted vault, deny every open prompt.
+ */
+async function lockNow () {
+  await clearSessionKey();
+  disarmIdleTimer();
+  denyAllPending();
+  await updateActionBadge();
+  await pushPageStates();
+  if (DEBUG) console.log('[Podkey] Vault locked');
+}
+
+/** Locking while a prompt is open answers it with a no, so that signature never happens. */
+function denyAllPending () {
+  for (const [requestId, entry] of pendingApprovals) {
+    pendingApprovals.delete(requestId);
+    entry.resolve({ approved: false, trust: false, locked: true });
+    if (entry.windowId != null) chrome.windows?.remove?.(entry.windowId)?.catch?.(() => {});
+  }
+}
+
+// One prompt at a time per site, whatever it is for (consent, sign-in, unlock),
+// so a page cannot stack windows: later requests from the site wait their turn.
+const slots = new Map();
+
+function runExclusive (origin, fn) {
+  const previous = slots.get(origin) ?? Promise.resolve();
+  const run = previous.then(fn);
+  const tail = run.catch(() => {});
+  slots.set(origin, tail);
+  tail.then(() => { if (slots.get(origin) === tail) slots.delete(origin); });
+  return run;
+}
+
+// After a no, a site is not asked again for this long (answered "no" at once).
+const PROMPT_COOLDOWN_MS = 30_000;
+const deniedUntil = new Map();
+
+/** Ask the person, unless the site was told no moments ago. Call inside runExclusive. */
+async function askConsent (origin, action, eventPreview, options) {
+  const now = Date.now();
+  for (const [site, until] of deniedUntil) if (until <= now) deniedUntil.delete(site);
+  if (deniedUntil.has(origin)) return { approved: false, trust: false };
+
+  const decision = await showPermissionPrompt(origin, action, eventPreview, options);
+  // A lock that closed the prompt is not the person saying no.
+  if (!decision.approved && !decision.locked) deniedUntil.set(origin, Date.now() + PROMPT_COOLDOWN_MS);
+  return decision;
+}
+
+// Closing a spend or approval window rejects its pending request immediately.
+// (Guarded: some unit tests' chrome stubs have no windows.onRemoved API.)
 
 /**
  * sidestr spends (sidestr/spec proposals/browser-signer.md). Each one opens the
@@ -275,7 +523,7 @@ async function handleMessage (message, sender) {
  */
 const spends = createSpends({
   ensureUnlocked: () => ensureUnlocked(),
-  getKeypair: () => getKeypair(),
+  getKeypair: () => useKeypair(),
   signSighashes,
   openWindow: (id) => new Promise((resolve, reject) => {
     chrome.windows.create({
@@ -288,8 +536,6 @@ const spends = createSpends({
   })
 });
 
-// Closing a spend or approval window rejects its pending request immediately.
-// (Guarded: some unit tests' chrome stubs have no windows.onRemoved API.)
 chrome.windows?.onRemoved?.addListener((windowId) => {
   spends.windowClosed(windowId);
   for (const [requestId, entry] of pendingApprovals) {
@@ -369,6 +615,17 @@ async function ensureUnlocked () {
   throw new Error('No key in Podkey. Open the extension to generate or import a key first.');
 }
 
+// An untrusted page that was just approved is still untrusted: if Podkey then
+// cannot unlock, it hears one text whether the key is locked or missing.
+async function ensureUnlockedFor (wasTrusted) {
+  try {
+    await ensureUnlocked();
+  } catch (error) {
+    if (wasTrusted) throw error;
+    throw new Error('Podkey could not use your key. Open Podkey to unlock it or set one up, then try again.');
+  }
+}
+
 /**
  * Best-effort: surface the popup so the user can unlock. Never throws — the
  * caller still rejects with the "locked" message if the window cannot open.
@@ -391,88 +648,76 @@ function openUnlockPopup () {
  * Get public key with user permission
  */
 async function handleGetPublicKey (origin, _sender) {
-  if (!origin) throw new Error('Missing origin');
-  // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
-  await ensureUnlocked();
-
-  // Check if origin is trusted
-  const trusted = await isTrustedOrigin(origin);
-
-  if (!trusted) {
-    // Show permission prompt
-    const { approved, trust } = await showPermissionPrompt(origin, 'read your public key');
-
-    if (!approved) {
-      throw new Error('User denied permission');
+  return runExclusive(origin, async () => {
+    // The person is asked before anything else: an untrusted page learns nothing
+    // about the lock state from how it is answered, and cannot open unlock windows.
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
+      const { approved, trust } = await askConsent(origin, 'read your public key');
+      if (!approved) throw new Error('User denied permission');
+      // Trust this origin unless the user chose "Approve once"
+      if (trust) await addTrustedOrigin(origin);
     }
+    // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
+    await ensureUnlockedFor(wasTrusted);
 
-    // Trust this origin unless the user chose "Approve once"
-    if (trust) {
-      await addTrustedOrigin(origin);
+    const keypair = await useKeypair();
+    if (!keypair || !keypair.publicKey || typeof keypair.publicKey !== 'string') {
+      throw new Error('Invalid keypair format');
     }
-  }
+    return String(keypair.publicKey);
+  });
+}
 
-  // Get and return public key (ensure it's a string)
-  const keypair = await getKeypair();
-  if (!keypair || !keypair.publicKey || typeof keypair.publicKey !== 'string') {
-    throw new Error('Invalid keypair format');
+// A page's event is rebuilt from the four fields that are signed, after checking
+// each is the type NIP-01 serialises them as, so the id always matches the
+// contents and nothing else the page attached is signed or returned.
+function cleanEvent (event) {
+  const ok = event && typeof event === 'object' &&
+    Number.isSafeInteger(event.kind) && event.kind >= 0 &&
+    Number.isSafeInteger(event.created_at) && event.created_at >= 0 &&
+    typeof event.content === 'string' &&
+    Array.isArray(event.tags) &&
+    event.tags.every((tag) => Array.isArray(tag) && tag.every((v) => typeof v === 'string'));
+  if (!ok) {
+    throw new Error('Invalid event: kind and created_at must be integers, tags an array of string arrays, content a string');
   }
-  return String(keypair.publicKey);
+  return { kind: event.kind, created_at: event.created_at, tags: event.tags, content: event.content };
 }
 
 /**
  * Sign event with user permission
  */
 async function handleSignEvent (event, origin, _sender) {
-  if (!origin) throw new Error('Missing origin');
-  // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
-  await ensureUnlocked();
+  const unsigned = cleanEvent(event);
 
-  const keypair = await getKeypair();
-
-  // A trusted origin signs without a prompt — the same trust model already used
-  // by GET_PUBLIC_KEY and nip44.{encrypt,decrypt} (decrypting DMs is strictly
-  // more sensitive than signing, and is silent for trusted origins). An
-  // untrusted origin always prompts, and approving it establishes revocable
-  // trust. The previous `&& autoSign && isSolidAuth` gate special-cased Solid
-  // kind-27235 and made Podkey unusable as a general NIP-07 signer — a normal
-  // client (kind 0/1/10002/22242…) re-prompted on every page load. isSolidAuth
-  // now only tunes the wording of the first-contact prompt.
-  const isSolidAuth = event.kind === 27235;
-  const trusted = await isTrustedOrigin(origin);
-
-  let shouldSign = trusted;
-
-  if (!shouldSign) {
-    // Show signing prompt with structured event preview (kind, content, key tags)
-    const actionLabel = isSolidAuth ? 'sign a Solid authentication event' : `sign an event (kind ${event.kind})`;
-    const previewData = buildEventPreviewPayload(event);
-    const { approved, trust } = await showPermissionPrompt(origin, actionLabel, previewData);
-
-    if (!approved) {
-      throw new Error('User denied signing');
+  return runExclusive(origin, async () => {
+    // A trusted origin signs without a prompt — the same trust model already used
+    // by GET_PUBLIC_KEY and nip44.{encrypt,decrypt} (decrypting DMs is strictly
+    // more sensitive than signing, and is silent for trusted origins). An
+    // untrusted origin always prompts, and approving it establishes revocable
+    // trust. isSolidAuth only tunes the wording of the first-contact prompt.
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
+      const isSolidAuth = unsigned.kind === 27235;
+      const actionLabel = isSolidAuth ? 'sign a Solid authentication event' : `sign an event (kind ${unsigned.kind})`;
+      const previewData = buildEventPreviewPayload(unsigned);
+      const { approved, trust } = await askConsent(origin, actionLabel, previewData);
+      if (!approved) throw new Error('User denied signing');
+      // Trust this origin unless the user chose "Approve once"
+      if (trust) await addTrustedOrigin(origin);
     }
+    await ensureUnlockedFor(wasTrusted);
 
-    // Trust this origin unless the user chose "Approve once"
-    if (!trusted && trust) {
-      await addTrustedOrigin(origin);
-    }
-  }
+    // The key is read only now, so locking while the prompt was open stopped this.
+    const keypair = await useKeypair();
+    if (!keypair) throw new Error('Podkey is locked. Open Podkey, unlock it, and try again.');
+    const signedEvent = await signEvent(unsigned, keypair.privateKey);
 
-  // Sign the event
-  const signedEvent = await signEvent(event, keypair.privateKey);
+    if (DEBUG) console.log('[Podkey] Event signed:', signedEvent.id.substring(0, 16) + '...');
 
-  if (DEBUG) console.log('[Podkey] Event signed:', signedEvent.id.substring(0, 16) + '...');
-
-  // Ensure event structure is correct (tags should be array, content should be string)
-  // Preserve original event structure but ensure required fields are correct types
-  return {
-    ...signedEvent,
-    kind: Number(signedEvent.kind),
-    created_at: Number(signedEvent.created_at),
-    tags: Array.isArray(signedEvent.tags) ? signedEvent.tags : [],
-    content: String(signedEvent.content || '')
-  };
+    return signedEvent;
+  });
 }
 
 /**
@@ -486,26 +731,26 @@ async function handleSignEvent (event, origin, _sender) {
  * @returns {Promise<{privateKey: string, publicKey: string}>}
  */
 async function resolveKeypairForEncryption (origin, action) {
-  if (!origin) throw new Error('Missing origin');
-  // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
-  await ensureUnlocked();
-
-  const trusted = await isTrustedOrigin(origin);
-  if (!trusted) {
-    const { approved, trust } = await showPermissionPrompt(origin, action);
-    if (!approved) {
-      throw new Error('User denied permission');
+  return runExclusive(origin, async () => {
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
+      const { approved, trust } = await askConsent(origin, action);
+      if (!approved) {
+        throw new Error('User denied permission');
+      }
+      if (trust) {
+        await addTrustedOrigin(origin);
+      }
     }
-    if (trust) {
-      await addTrustedOrigin(origin);
-    }
-  }
+    // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
+    await ensureUnlockedFor(wasTrusted);
 
-  const keypair = await getKeypair();
-  if (!keypair || typeof keypair.privateKey !== 'string') {
-    throw new Error('Invalid keypair format');
-  }
-  return keypair;
+    const keypair = await useKeypair();
+    if (!keypair || typeof keypair.privateKey !== 'string') {
+      throw new Error('Invalid keypair format');
+    }
+    return keypair;
+  });
 }
 
 /**
@@ -550,7 +795,9 @@ async function handleGenerateKeypair (passphrase) {
     const keypair = await generateKeypair();
     await createVault(keypair.privateKey, passphrase);     // encrypted at rest
     await storeKeypair(keypair.privateKey, keypair.publicKey); // unlocked session
+    armIdleTimer();
     await updateActionBadge();
+    await pushPageStates();
     if (DEBUG) console.log('[Podkey] Keypair generated, sealed, and unlocked');
 
     return {
@@ -578,7 +825,9 @@ async function handleImportKeypair (privateKey, passphrase) {
 
   await createVault(hexKey, passphrase);     // encrypted at rest (validates passphrase)
   await storeKeypair(hexKey, publicKey);     // unlocked session
+  armIdleTimer();
   await updateActionBadge();
+  await pushPageStates();
 
   if (DEBUG) console.log('[Podkey] Keypair imported and sealed');
 
@@ -596,7 +845,9 @@ async function handleUnlockVault (passphrase) {
   const privateKey = await unlockVault(passphrase);   // throws on wrong passphrase
   const publicKey = getPublicKey(privateKey);
   await storeKeypair(privateKey, publicKey);          // populate session cache
+  armIdleTimer();
   await updateActionBadge();
+  await pushPageStates();
 
   if (DEBUG) console.log('[Podkey] Vault unlocked');
 
@@ -614,18 +865,59 @@ async function handleSetSessionKey (privateKey) {
     throw new Error('Passkey produced a different identity');
   }
   await storeKeypair(hexKey, publicKey);
+  armIdleTimer();
   await updateActionBadge();
+  await pushPageStates();
   return { state: 'unlocked', exists: true, publicKey, did: `did:nostr:${publicKey}` };
 }
 
 /**
- * Lock the vault: drop the in-memory key but keep the encrypted vault on disk.
+ * Check a passphrase by decrypting the vault with it (never by comparing
+ * strings), for the popup to gate showing the key.
  */
-async function handleLockVault () {
-  await clearSessionKey();
+async function handleVerifyPassphrase (passphrase) {
+  if (typeof passphrase !== 'string') return { ok: false };
+  try {
+    await unlockVault(passphrase);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Seal a key that older builds left unencrypted into a vault. The plaintext
+ * copy is deleted only after the vault has been written and decrypts back to
+ * the same key, so no failure can lose it.
+ */
+async function handleSealLegacyKey (passphrase) {
+  const legacy = await getLegacyPlaintextKey();
+  if (!legacy) throw new Error('There is no unsealed key to protect');
+  const privateKey = normalizeSecretKeyToHex(legacy);
+  const publicKey = getPublicKey(privateKey);
+
+  const { podkey_passkey: passkey } = await chrome.storage.local.get(['podkey_passkey']);
+  if (await hasVault()) {
+    // A vault of its own: only the same key may be dropped; a different one is never overwritten.
+    const existing = await unlockVault(passphrase);
+    if (existing !== privateKey) {
+      throw new Error('Podkey already holds a different key. Export the old key first, then remove it.');
+    }
+  } else {
+    if (passkey) throw new Error('Podkey already holds a passkey identity. Export the old key first, then remove it.');
+    await createVault(privateKey, passphrase);
+    if ((await unlockVault(passphrase)) !== privateKey) {
+      await wipeVault();
+      throw new Error('The sealed key did not read back; the old key was kept');
+    }
+  }
+
+  await storeKeypair(privateKey, publicKey);
+  await removeLegacyPlaintextKey();
+  armIdleTimer();
   await updateActionBadge();
-  if (DEBUG) console.log('[Podkey] Vault locked');
-  return { ok: true };
+  await pushPageStates();
+  return await handleGetKeypairStatus();
 }
 
 /**
@@ -636,13 +928,15 @@ async function handleLockVault () {
  *   - 'none'     — no vault at all (show setup)
  */
 async function handleGetKeypairStatus () {
+  const legacyPlaintextKey = await hasLegacyPlaintextKey();
   if (await hasKeypair()) {
     const keypair = await getKeypair();
     return {
       state: 'unlocked',
       exists: true,
       publicKey: keypair.publicKey,
-      did: `did:nostr:${keypair.publicKey}`
+      did: `did:nostr:${keypair.publicKey}`,
+      legacyPlaintextKey
     };
   }
 
@@ -653,7 +947,8 @@ async function handleGetKeypairStatus () {
       state: 'locked',
       exists: true,
       publicKey: publicKey || null,
-      did: publicKey ? `did:nostr:${publicKey}` : null
+      did: publicKey ? `did:nostr:${publicKey}` : null,
+      legacyPlaintextKey
     };
   }
 
@@ -664,7 +959,7 @@ async function handleGetKeypairStatus () {
     await chrome.storage.local.remove(['podkey_public_key']);
   }
 
-  return { state: 'none', exists: false };
+  return { state: 'none', exists: false, legacyPlaintextKey };
 }
 
 /**
@@ -691,6 +986,7 @@ async function showPermissionPrompt (origin, action, eventPreview, { once = true
 
     const entry = {
       windowId: null,
+      origin,
       resolve: (decision) => {
         clearTimeout(timeout);
         resolve(decision);
@@ -771,60 +1067,80 @@ const nip98Asked = new Set();
 function askToAuthenticate (caller) {
   if (nip98Asked.has(caller)) return;
   nip98Asked.add(caller);
-  showPermissionPrompt(caller, 'sign you in to Solid servers and use your key', '', { once: false })
-    .then(async ({ approved }) => {
-      if (!approved) return;
-      await addTrustedOrigin(caller);
+  runExclusive(caller, async () => {
+    if (await isTrustedOrigin(caller)) {
       nip98Asked.delete(caller);
-    })
-    .catch(() => {});
+      return;
+    }
+    const { approved, locked } = await askConsent(caller, 'sign you in to Solid servers and use your key', '', { once: false });
+    if (locked) nip98Asked.delete(caller);
+    if (!approved) return;
+    await addTrustedOrigin(caller);
+    nip98Asked.delete(caller);
+  }).catch(() => {});
+}
+
+async function hasKeySetUp () {
+  if (await hasKeypair()) return true;
+  const { podkey_passkey: passkey } = await chrome.storage.local.get(['podkey_passkey']);
+  return (await hasVault()) || Boolean(passkey);
 }
 
 /**
- * Create a NIP-98 auth header for a page's request (asked for by the content script)
- * @param {string|null} caller - Origin of the asking page, as Chrome reports it
- * @param {string} url - Request URL
- * @param {string} method - HTTP method
- * @param {string|ArrayBuffer|Blob|null} body - Request body
- * @param {string|null} bodyHash - SHA-256 of the body, hex, computed in the page
- * @returns {Promise<string|null>} Authorization header value, or null for no header
+ * A page tells Podkey, fire and forget, which server it is about to call. An
+ * untrusted page can start the sign-in prompt only for a well-known Solid host:
+ * a prompt for any server the person uses would tell the page which they use.
+ * @param {string|null} caller - Origin of the page, as Chrome reports it
+ * @param {string} targetOrigin - Origin the page is about to call
  */
-async function createNip98AuthHeader (caller, url, method, body = null, bodyHash = null) {
+async function handleNip98Notice (caller, targetOrigin) {
+  if (!caller || typeof targetOrigin !== 'string') return;
+  let target;
+  try { target = new URL(targetOrigin); } catch { return; }
+  if (!/^https?:$/.test(target.protocol) || !isLikelySolidServer(target.origin)) return;
+
+  // "A key is set up", not "unlocked": whether the window opens must not tell the page the lock state.
+  const [hasKey, autoSign, trusted] = await Promise.all([hasKeySetUp(), getAutoSign(), getTrustedOrigins()]);
+  if (!hasKey || !autoSign || Object.hasOwn(trusted, caller)) return;
+  askToAuthenticate(caller);
+}
+
+/**
+ * Create a NIP-98 auth header for a page's request (asked for by the content script).
+ * Two phases: when the page has a body and the worker would sign, it answers
+ * {needHash:true} and the page asks again with the body's SHA-256.
+ * @param {string|null} caller - Origin of the asking page, as Chrome reports it
+ * @param {string} url - Absolute request URL
+ * @param {string} method - HTTP method
+ * @param {boolean} hasBody - whether the request carries a body
+ * @param {string|null} bodyHash - SHA-256 of the body, hex, computed in the page
+ * @returns {Promise<{token: string}|{needHash: true}|null>} null means no header
+ */
+async function createNip98AuthHeader (caller, url, method, hasBody, bodyHash = null) {
   try {
     const target = new URL(url);
     if (!caller || !/^https?:$/.test(target.protocol) || typeof method !== 'string' || !method) return null;
     const verb = NORMALISED_METHODS.test(method) ? method.toUpperCase() : method;
+    target.hash = '';
 
     // The same reads for every request, then no more waiting before a refusal:
     // how long "no" takes must not tell a page which servers the person uses.
     const [hasKey, autoSign, trusted] = await Promise.all([hasKeypair(), getAutoSign(), getTrustedOrigins()]);
     if (!hasKey || !autoSign) return null;
 
+    // A token is the person's signature, so it is only made for a page they
+    // trust, exactly as SIGN_EVENT is. Any other page gets none; the sign-in
+    // prompt, for well-known Solid hosts only, comes from NIP98_NOTICE.
+    if (!Object.hasOwn(trusted, caller)) return null;
+
     // Podkey signs in to servers the person trusts and to the well-known Solid
     // hosts. Being signed in to is not trust: a server gains nothing else by it.
     if (!Object.hasOwn(trusted, target.origin) && !isLikelySolidServer(target.origin)) return null;
 
-    // A token is the person's signature, so it is only made for a page they
-    // trust, exactly as SIGN_EVENT is. Any other page gets none now and the
-    // person is asked, without the answer waiting; a yes covers later requests.
-    if (!Object.hasOwn(trusted, caller)) {
-      askToAuthenticate(caller);
-      return null;
-    }
-
-    // Prefer a body hash computed in the page context (the only place where
-    // FormData / URLSearchParams / streamed bodies survive intact). Fall back
-    // to hashing here for body types that cross the message channel losslessly.
-    let resolvedBodyHash = typeof bodyHash === 'string' && /^[0-9a-f]{64}$/.test(bodyHash) ? bodyHash : '';
-    if (!resolvedBodyHash && body) {
-      if (typeof body === 'string') {
-        resolvedBodyHash = bytesToHex(sha256(new TextEncoder().encode(body)));
-      } else if (body instanceof ArrayBuffer) {
-        resolvedBodyHash = bytesToHex(sha256(new Uint8Array(body)));
-      } else if (body instanceof Blob) {
-        resolvedBodyHash = bytesToHex(sha256(new Uint8Array(await body.arrayBuffer())));
-      }
-    }
+    // The hash is computed in the page, the only place where FormData /
+    // URLSearchParams / streamed bodies survive intact.
+    const resolvedBodyHash = typeof bodyHash === 'string' && /^[0-9a-f]{64}$/.test(bodyHash) ? bodyHash : '';
+    if (!resolvedBodyHash && hasBody) return { needHash: true };
 
     // Always create a fresh signed event (no caching -- reusing signed events
     // causes replay issues and servers with replay protection reject them).
@@ -835,7 +1151,7 @@ async function createNip98AuthHeader (caller, url, method, body = null, bodyHash
       content: '',
       created_at: Math.floor(Date.now() / 1000),
       tags: [
-        ['u', url],
+        ['u', target.href],
         ['method', verb],
         ['nonce', bytesToHex(crypto.getRandomValues(new Uint8Array(16)))]
       ]
@@ -845,7 +1161,8 @@ async function createNip98AuthHeader (caller, url, method, body = null, bodyHash
       event.tags.push(['payload', resolvedBodyHash]);
     }
 
-    const keypair = await getKeypair();
+    const keypair = await useKeypair();
+    if (!keypair) return null;
     const signedEvent = await signEvent(event, keypair.privateKey);
 
     if (DEBUG) {
@@ -853,7 +1170,7 @@ async function createNip98AuthHeader (caller, url, method, body = null, bodyHash
       console.log('[Podkey] Public key (did:nostr):', `did:nostr:${keypair.publicKey}`);
     }
 
-    return `Nostr ${encodeNip98Header(signedEvent)}`;
+    return { token: `Nostr ${encodeNip98Header(signedEvent)}` };
   } catch (error) {
     console.error('[Podkey] Error creating NIP-98 auth header:', error);
     return null;

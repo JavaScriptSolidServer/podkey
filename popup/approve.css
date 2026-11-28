@@ -89,11 +89,10 @@ body {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   padding: 9px 11px;
-  /* Long/hostile origins wrap and stay contained; cannot push layout. */
+  /* Long/hostile origins wrap in full: a fixed-height scrolling badge could
+     push the registrable domain (the end of the host) out of view. */
   word-break: break-all;
   overflow-wrap: anywhere;
-  max-height: 84px;
-  overflow-y: auto;
 }
 
 /* ---- Action ---- */

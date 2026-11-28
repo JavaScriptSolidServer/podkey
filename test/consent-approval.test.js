@@ -99,11 +99,16 @@ function lastRequestId () {
 /** Resolve a pending prompt by sending the popup's APPROVE_SIGNING message. */
 function respond (requestId, approved, trust) {
   const msg = { type: 'APPROVE_SIGNING', requestId, approved };
+  // trust is only ever granted by an explicit true; an omitted field means "once"
   if (trust !== undefined) msg.trust = trust;
   onMessage(msg, EXT_UI_SENDER, () => {});
 }
 
 const SOLID_EVENT = { kind: 27235, created_at: 1700000000, tags: [['u', 'https://pod.test/']], content: '' };
+// each test asks as a site of its own: a no starts a 30 s cool-down for the site
+let siteCount = 0;
+const site = () => `https://site-${++siteCount}.test`;
+
 const NOTE_EVENT = { kind: 1, created_at: 1700000000, tags: [], content: 'gm' };
 
 describe('consent gate / approval flow', () => {
@@ -137,7 +142,7 @@ describe('consent gate / approval flow', () => {
   });
 
   it('approve resolves the pending request with the public key', async () => {
-    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://app.test' });
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: site() });
     await flush();
     respond(lastRequestId(), true);
     const result = await pending;
@@ -145,7 +150,7 @@ describe('consent gate / approval flow', () => {
   });
 
   it('deny rejects the request with "User denied permission"', async () => {
-    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://app.test' });
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: site() });
     await flush();
     respond(lastRequestId(), false);
     const result = await pending;
@@ -153,7 +158,7 @@ describe('consent gate / approval flow', () => {
   });
 
   it('APPROVE_SIGNING approved:false (popup beforeunload = deny) rejects signing', async () => {
-    const pending = send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: 'https://app.test' });
+    const pending = send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: site() });
     await flush();
     // The approve popup sends {approved:false} on window beforeunload (closing
     // the window without choosing = deny). Same wire message, approved:false.
@@ -175,7 +180,7 @@ describe('consent gate / approval flow', () => {
 
   it('does NOT auto-deny before 60s elapse', async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
-    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://app.test' });
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: site() });
     await flush();
     mock.timers.tick(59999); // one ms short of the deadline
     // Still pending — a late approval must win the race.
@@ -186,7 +191,7 @@ describe('consent gate / approval flow', () => {
 
   it('a late APPROVE_SIGNING after timeout is ignored (entry already deleted)', async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
-    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://app.test' });
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: site() });
     await flush();
     const id = lastRequestId();
     mock.timers.tick(60001);
@@ -246,7 +251,7 @@ describe('trusted-origin auto-path (general signer)', () => {
     const first = send({ type: 'SIGN_EVENT', event: SOLID_EVENT, origin: 'https://new.test' });
     await flush();
     assert.equal(windowsCreated.length, 1);
-    respond(lastRequestId(), true);
+    respond(lastRequestId(), true, true);
     await first;
     // Second request from the now-trusted origin — a *different* (non-Solid)
     // kind — auto-signs with no further popup.
@@ -321,12 +326,13 @@ describe('the asking page is the one Chrome reports', () => {
   });
 
   it('a page cannot answer its own prompt', async () => {
-    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://evil.test' });
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: site() });
     await flush();
     const requestId = lastRequestId();
-    onMessage({ type: 'APPROVE_SIGNING', requestId, approved: true }, pageSender('https://evil.test'), () => {});
-    await flush();
-    assert.equal(await isTrustedOrigin('https://evil.test'), false);
+    const evil = new URL('https://x/' + windowsCreated[0].url).searchParams.get('origin');
+    const answer = await new Promise((resolve) => onMessage({ type: 'APPROVE_SIGNING', requestId, approved: true, trust: true }, pageSender(evil), resolve));
+    assert.match(answer.error, /not allowed from web content/);
+    assert.equal(await isTrustedOrigin(evil), false);
     respond(requestId, false);
     assert.match((await pending).error, /denied/i);
   });
