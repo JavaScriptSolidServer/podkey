@@ -59,8 +59,9 @@ const promptFor = (i) => new URL('https://x/' + windowsCreated[i].url).searchPar
 const answer = (i, approved, trust = true) => onMessage({ type: 'APPROVE_SIGNING', requestId: promptFor(i).get('id'), approved, trust }, EXT_UI_SENDER, () => {});
 
 /** Decode a `Nostr <base64>` header back into the signed event object. */
-function decodeHeader (header) {
-  assert.equal(typeof header, 'string', 'expected a header string');
+function decodeHeader (answer) {
+  const header = answer?.token;
+  assert.equal(typeof header, 'string', 'expected a {token} answer');
   assert.match(header, /^Nostr /, 'NIP-98 header must use the "Nostr " scheme');
   return JSON.parse(Buffer.from(header.slice('Nostr '.length), 'base64').toString('utf8'));
 }
@@ -120,13 +121,18 @@ describe('NIP-98 token freshness (per-token nonce)', () => {
 });
 
 describe('NIP-98 payload body-hash tag', () => {
-  it('adds a payload tag with the sha-256 of a string body', async () => {
+  it('asks for the body hash, then adds it as a payload tag', async () => {
     await addTrustedOrigin('https://pod.test');
+    // the page hashes the body and asks again once the worker has said it needs the hash
     const body = '{"hello":"world"}';
-    const event = decodeHeader(await send({
-      type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'POST', body
-    }));
+    const first = await send({
+      type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'POST', hasBody: true
+    });
+    assert.deepEqual(first, { needHash: true });
     const expected = createHash('sha256').update(body, 'utf8').digest('hex');
+    const event = decodeHeader(await send({
+      type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'POST', hasBody: true, bodyHash: expected
+    }));
     assert.equal(tagValue(event, 'payload'), expected);
   });
 
@@ -141,10 +147,19 @@ describe('NIP-98 payload body-hash tag', () => {
     assert.equal(tagValue(event, 'payload'), bodyHash);
   });
 
+  it('never answers needHash for a request the worker would not sign', async () => {
+    const hasBody = true;
+    assert.equal(await send({ type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://example.com/r', method: 'POST', hasBody }), null);
+    assert.equal(await send({ type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'POST', hasBody }, pageSender('https://stranger.test')), null);
+    await setAutoSign(false);
+    await addTrustedOrigin('https://pod.test');
+    assert.equal(await send({ type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'POST', hasBody }), null);
+  });
+
   it('omits the payload tag when there is no body', async () => {
     await addTrustedOrigin('https://pod.test');
     const event = decodeHeader(await send({
-      type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'GET'
+      type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'GET', hasBody: false
     }));
     assert.equal(tagValue(event, 'payload'), undefined);
   });
@@ -153,7 +168,7 @@ describe('NIP-98 payload body-hash tag', () => {
 describe('well-known Solid hosts: exact-host matching', () => {
   it('signs in to a well-known Solid host without trusting it', async () => {
     const header = await send({ type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://inrupt.net/profile/card', method: 'GET' });
-    assert.equal(typeof header, 'string', 'inrupt.net is signed in to');
+    assert.equal(typeof header.token, 'string', 'inrupt.net is signed in to');
     assert.equal(decodeHeader(header).kind, 27235);
     assert.equal(await isTrustedOrigin('https://inrupt.net'), false, 'being signed in to is not trust');
   });
@@ -185,7 +200,7 @@ describe('well-known Solid hosts: exact-host matching', () => {
   it('host matching is case-insensitive on the registrable host (URL-normalized)', async () => {
     // The URL parser lowercases the host, so INRUPT.NET resolves to inrupt.net.
     const header = await send({ type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://INRUPT.NET/x', method: 'GET' });
-    assert.equal(typeof header, 'string');
+    assert.equal(typeof header.token, 'string');
   });
 
   it('binds the u tag to the exact requested URL', async () => {
@@ -223,41 +238,64 @@ describe('a token is made only for a page the person trusts', () => {
 
   beforeEach(async () => { await addTrustedOrigin(POD); });
 
-  it('gives an untrusted page no token for a trusted pod, and asks the person once', async () => {
+  const notice = (sender, targetOrigin) => send({ type: 'NIP98_NOTICE', targetOrigin }, sender);
+
+  it('gives an untrusted page no token and never prompts for a request', async () => {
     const evil = pageSender('https://evil-one.test');
-    assert.equal(await ask(evil), null);
     assert.equal(await ask(evil), null);
     assert.equal(await ask(evil, { url: 'https://inrupt.net/r' }), null);
     await tick();
+    assert.equal(windowsCreated.length, 0, 'asking to sign opens nothing: only a notice can');
+  });
+
+  it('a notice about a server the person trusts, but is not well known, opens no prompt', async () => {
+    // a prompt here would tell the page the person uses that server
+    const evil = pageSender('https://evil-two.test');
+    assert.equal(await notice(evil, POD), null);
+    assert.equal(await notice(evil, 'https://example.com'), null);
+    assert.equal(await notice(evil, 'not a url'), null);
+    assert.equal(await notice(evil, undefined), null);
+    await tick();
+    assert.equal(windowsCreated.length, 0);
+  });
+
+  it('a notice about a well-known Solid host asks the person once, in neutral words', async () => {
+    const evil = pageSender('https://evil-three.test');
+    await notice(evil, 'https://inrupt.net');
+    await notice(evil, 'https://alice.solidcommunity.net');
+    await tick();
     assert.equal(windowsCreated.length, 1, 'one prompt per asking site');
-    assert.equal(promptFor(0).get('origin'), 'https://evil-one.test');
+    assert.equal(promptFor(0).get('origin'), 'https://evil-three.test');
     assert.doesNotMatch(promptFor(0).get('action'), /pod\.test|inrupt/, 'the page does not word the prompt');
     assert.equal(promptFor(0).get('once'), '0', 'no single request is left to approve once');
   });
 
+  it('a notice from a trusted page, or with auto-sign off, asks nothing', async () => {
+    await notice(pageSender(APP), 'https://inrupt.net');
+    await setAutoSign(false);
+    await notice(pageSender('https://evil-four.test'), 'https://inrupt.net');
+    await tick();
+    assert.equal(windowsCreated.length, 0);
+  });
+
   it('a no is not asked again; a yes covers later requests', async () => {
-    const denied = pageSender('https://evil-two.test');
-    await ask(denied);
+    const denied = pageSender('https://evil-five.test');
+    await notice(denied, 'https://inrupt.net');
     await tick();
     answer(0, false);
     await tick();
-    assert.equal(await ask(denied), null);
+    await notice(denied, 'https://inrupt.net');
     await tick();
     assert.equal(windowsCreated.length, 1);
-    assert.equal(await isTrustedOrigin('https://evil-two.test'), false);
+    assert.equal(await isTrustedOrigin('https://evil-five.test'), false);
 
     const approved = pageSender('https://new-app.test');
+    await notice(approved, 'https://inrupt.net');
     assert.equal(await ask(approved), null, 'no token before the answer');
     await tick();
     answer(1, true);
     await tick();
     assert.equal(decodeHeader(await ask(approved)).kind, 27235);
-  });
-
-  it('does not ask on behalf of a server Podkey does not sign in to', async () => {
-    assert.equal(await ask(pageSender('https://evil-three.test'), { url: 'https://example.com/r' }), null);
-    await tick();
-    assert.equal(windowsCreated.length, 0);
   });
 
   it('ignores an origin written into the message, and refuses sub-frames and opaque origins', async () => {
@@ -274,7 +312,7 @@ describe('a token is made only for a page the person trusts', () => {
   });
 
   it('refuses an untrusted page after the same storage reads, whatever the server', async () => {
-    const evil = pageSender('https://evil-five.test');
+    const evil = pageSender('https://evil-six.test');
     const reads = async (url) => {
       let count = 0;
       const { local, session } = chrome.storage;
@@ -304,7 +342,7 @@ describe('a token is made only for a page the person trusts', () => {
   });
 
   it('a signed-in-to Solid host gains no use of the key', async () => {
-    assert.equal(typeof await ask(undefined, { url: 'https://alice.solidcommunity.net/r' }), 'string');
+    assert.equal(typeof (await ask(undefined, { url: 'https://alice.solidcommunity.net/r' })).token, 'string');
     const pending = send({ type: 'SIGN_EVENT', origin: 'https://alice.solidcommunity.net', event: { kind: 1, created_at: 1, tags: [], content: 'x' } }, pageSender('https://alice.solidcommunity.net'));
     await tick();
     assert.equal(windowsCreated.length, 1, 'the Solid host still has to ask');
@@ -322,5 +360,6 @@ describe('a token is made only for a page the person trusts', () => {
   it('drops a body hash that is not a SHA-256 hex digest', async () => {
     const event = decodeHeader(await ask(undefined, { method: 'POST', bodyHash: 'not-a-hash' }));
     assert.equal(tagValue(event, 'payload'), undefined);
+    assert.deepEqual(await ask(undefined, { method: 'POST', hasBody: true, bodyHash: 'not-a-hash' }), { needHash: true });
   });
 });

@@ -19,6 +19,7 @@ const STORAGE_KEYS = {
   PUBLIC_KEY: 'podkey_public_key',
   TRUSTED_ORIGINS: 'podkey_trusted_origins',
   AUTO_SIGN: 'podkey_auto_sign',
+  DISABLED_ORIGINS: 'podkey_disabled_origins',
   PROFILES: 'podkey_profiles',
   CURRENT_PROFILE: 'podkey_current_profile'
 };
@@ -47,8 +48,8 @@ export async function storeKeypair(privateKey, publicKey) {
     [STORAGE_KEYS.PUBLIC_KEY]: publicKey
   });
 
-  // Remove any legacy private key from local storage left by older versions
-  await chrome.storage.local.remove([STORAGE_KEYS.PRIVATE_KEY]);
+  // A pre-0.0.8 plaintext key in local storage is deliberately left alone: it
+  // is only removed once it has been sealed in a vault (see removeLegacyPlaintextKey).
 
   console.log('[Podkey] Keypair stored (private key in session storage only)');
 }
@@ -196,4 +197,58 @@ export async function setAutoSign(enabled) {
   await chrome.storage.local.set({
     [STORAGE_KEYS.AUTO_SIGN]: enabled
   });
+}
+
+/**
+ * The sites the person has switched Podkey off for.
+ * @returns {Promise<Object>} Map of origin -> { addedAt }
+ */
+export async function getDisabledOrigins() {
+  const { [STORAGE_KEYS.DISABLED_ORIGINS]: disabled = {} } =
+    await chrome.storage.local.get([STORAGE_KEYS.DISABLED_ORIGINS]);
+
+  return disabled;
+}
+
+/**
+ * Switch Podkey off (or back on) for one site.
+ * @param {string} origin - Origin, e.g. https://example.com
+ * @param {boolean} disabled - true to switch off
+ */
+export async function setOriginDisabled(origin, disabled) {
+  const list = { ...(await getDisabledOrigins()) };
+  if (disabled) list[origin] = { addedAt: Date.now() };
+  else delete list[origin];
+
+  await chrome.storage.local.set({ [STORAGE_KEYS.DISABLED_ORIGINS]: list });
+}
+
+/**
+ * Whether a key written by builds before 0.0.8 is still on disk, unencrypted.
+ * @returns {Promise<boolean>}
+ */
+export async function hasLegacyPlaintextKey() {
+  const { [STORAGE_KEYS.PRIVATE_KEY]: legacy } =
+    await chrome.storage.local.get([STORAGE_KEYS.PRIVATE_KEY]);
+
+  return typeof legacy === 'string' && legacy.length > 0;
+}
+
+/**
+ * Read the legacy plaintext key (only to seal it into a vault).
+ * @returns {Promise<string|null>}
+ */
+export async function getLegacyPlaintextKey() {
+  const { [STORAGE_KEYS.PRIVATE_KEY]: legacy } =
+    await chrome.storage.local.get([STORAGE_KEYS.PRIVATE_KEY]);
+
+  return typeof legacy === 'string' && legacy.length > 0 ? legacy : null;
+}
+
+/**
+ * Delete the legacy plaintext key. Callers must have sealed it first.
+ * @returns {Promise<void>}
+ */
+export async function removeLegacyPlaintextKey() {
+  await chrome.storage.local.remove([STORAGE_KEYS.PRIVATE_KEY]);
 }

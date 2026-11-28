@@ -8,6 +8,7 @@
  *       { type: 'APPROVE_SIGNING', requestId, approved: <bool>, trust: <bool> }).
  *   - Closing the popup (beforeunload) or pressing Escape sends approved:false.
  *   - A 60-second auto-deny countdown denies if the user does nothing.
+ *   - While open it pings the worker (APPROVAL_KEEPALIVE) every 20 seconds.
  *   - A brief anti-clickjacking grace delay keeps Approve disabled on initial paint.
  *
  * All origin and payload strings come from web pages and are written strictly
@@ -36,9 +37,21 @@ function sendDecision (approved, trust = false) {
     type: 'APPROVE_SIGNING',
     requestId,
     approved,
-    trust: approved ? Boolean(trust) : false
+    // always sent: the worker trusts the site only for an explicit true
+    trust: approved && trust === true
   });
 }
+
+// An open prompt keeps the service worker alive, as the spend window does, so a
+// slow decision is not lost to the worker being stopped.
+const KEEPALIVE_MS = 20_000;
+const keepalive = setInterval(() => {
+  if (decisionSent) {
+    clearInterval(keepalive);
+    return;
+  }
+  chrome.runtime.sendMessage({ type: 'APPROVAL_KEEPALIVE', requestId }).catch?.(() => {});
+}, KEEPALIVE_MS);
 
 // ---- Populate UI (textContent only — never innerHTML for untrusted data) ----
 
