@@ -678,7 +678,11 @@ async function handleGetPublicKey (origin, _sender) {
 // A page's event is rebuilt from the four fields that are signed, after checking
 // each is the type NIP-01 serialises them as, so the id always matches the
 // contents and nothing else the page attached is signed or returned.
-function cleanEvent (event) {
+function cleanEvent (input) {
+  // NIP-07 clients may leave out empty tags and content; a field that is there must be right.
+  const event = input && typeof input === 'object' && !Array.isArray(input)
+    ? { ...input, tags: input.tags === undefined ? [] : input.tags, content: input.content === undefined ? '' : input.content }
+    : input;
   const ok = event && typeof event === 'object' &&
     Number.isSafeInteger(event.kind) && event.kind >= 0 &&
     Number.isSafeInteger(event.created_at) && event.created_at >= 0 &&
