@@ -12,6 +12,8 @@ import {
   unwrapPrivateKey,
   wrapPrivateKey
 } from '../src/passkey.js';
+import { equalBytes } from '@noble/ciphers/utils.js';
+import { hexToBytes } from '@noble/hashes/utils';
 import { hexToNsec } from '../src/keyformat.js';
 import * as sidestrSettings from '../src/sidestr/settings.js';
 import {
@@ -602,7 +604,10 @@ async function handleDerivedExport () {
     showFlowStatus('Use your passkey to confirm. With a security key, insert it, enter its PIN if asked, and touch it.');
     const prfOutput = await getPasskeyPrf(config.credentialId, fromBase64Url(config.prfSalt), config.transports);
     const derived = await deriveNostrKey(prfOutput, fromBase64Url(config.derivationSalt));
-    if (derived !== (await readSessionKey())) throw new Error('That passkey does not match the unlocked identity');
+    const session = await readSessionKey();
+    if (!session || !equalBytes(hexToBytes(derived), hexToBytes(session))) {
+      throw new Error('That passkey does not match the unlocked identity');
+    }
     await showExportScreen('vault');
     revealExportContent(derived);
     hideFlowStatus();
