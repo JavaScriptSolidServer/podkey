@@ -91,6 +91,11 @@ function syncApproveLabel () {
 }
 
 trustCheckbox.addEventListener('change', syncApproveLabel);
+// Some prompts have no single request to approve; they offer trust or nothing.
+if (params.get('once') === '0') {
+  trustCheckbox.checked = true;
+  trustCheckbox.disabled = true;
+}
 syncApproveLabel();
 
 // Brief anti-clickjacking grace period before Approve can be clicked.

@@ -676,7 +676,7 @@ async function handleGetKeypairStatus () {
  * @param {string} [eventPreview] - Optional preview of the event data
  * @returns {Promise<boolean>} True if user approved
  */
-async function showPermissionPrompt (origin, action, eventPreview) {
+async function showPermissionPrompt (origin, action, eventPreview, { once = true } = {}) {
   const requestId = crypto.randomUUID();
 
   return new Promise((resolve) => {
@@ -704,6 +704,9 @@ async function showPermissionPrompt (origin, action, eventPreview) {
       action: action || 'sign',
       preview: eventPreview || ''
     });
+    // The page behind a sign-in prompt has already been answered, so there is
+    // no single request to approve: that prompt offers trust or nothing.
+    if (!once) params.set('once', '0');
 
     const created = chrome.windows.create({
       url: `popup/approve.html?${params.toString()}`,
@@ -765,19 +768,13 @@ const NORMALISED_METHODS = /^(?:delete|get|head|options|post|put)$/i;
 // one open prompt per site, and a "no" is not asked again until a restart.
 const nip98Asked = new Set();
 
-// Sites approved with "Approve once": there is no single request left to
-// approve, since the page was already answered, so once means until this
-// worker next stops. Nothing is stored.
-const nip98Once = new Set();
-
 function askToAuthenticate (caller) {
   if (nip98Asked.has(caller)) return;
   nip98Asked.add(caller);
-  showPermissionPrompt(caller, 'sign you in to Solid servers and use your key')
-    .then(async ({ approved, trust }) => {
+  showPermissionPrompt(caller, 'sign you in to Solid servers and use your key', '', { once: false })
+    .then(async ({ approved }) => {
       if (!approved) return;
-      if (trust) await addTrustedOrigin(caller);
-      else nip98Once.add(caller);
+      await addTrustedOrigin(caller);
       nip98Asked.delete(caller);
     })
     .catch(() => {});
@@ -810,7 +807,7 @@ async function createNip98AuthHeader (caller, url, method, body = null, bodyHash
     // A token is the person's signature, so it is only made for a page they
     // trust, exactly as SIGN_EVENT is. Any other page gets none now and the
     // person is asked, without the answer waiting; a yes covers later requests.
-    if (!Object.hasOwn(trusted, caller) && !nip98Once.has(caller)) {
+    if (!Object.hasOwn(trusted, caller)) {
       askToAuthenticate(caller);
       return null;
     }

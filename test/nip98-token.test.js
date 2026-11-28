@@ -232,6 +232,7 @@ describe('a token is made only for a page the person trusts', () => {
     assert.equal(windowsCreated.length, 1, 'one prompt per asking site');
     assert.equal(promptFor(0).get('origin'), 'https://evil-one.test');
     assert.doesNotMatch(promptFor(0).get('action'), /pod\.test|inrupt/, 'the page does not word the prompt');
+    assert.equal(promptFor(0).get('once'), '0', 'no single request is left to approve once');
   });
 
   it('a no is not asked again; a yes covers later requests', async () => {
@@ -251,16 +252,6 @@ describe('a token is made only for a page the person trusts', () => {
     answer(1, true);
     await tick();
     assert.equal(decodeHeader(await ask(approved)).kind, 27235);
-  });
-
-  it('approve once signs the site in without trusting it', async () => {
-    const once = pageSender('https://once-app.test');
-    assert.equal(await ask(once), null);
-    await tick();
-    answer(0, true, false);
-    await tick();
-    assert.equal(decodeHeader(await ask(once)).kind, 27235);
-    assert.equal(await isTrustedOrigin('https://once-app.test'), false);
   });
 
   it('does not ask on behalf of a server Podkey does not sign in to', async () => {

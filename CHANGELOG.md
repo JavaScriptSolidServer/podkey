@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-11-28
+
+### Added
+
+- **Approve once.** The approval window has an "Always trust this site" box.
+  Leave it ticked to trust the site as before, or clear it to approve this one
+  request only. The Solid sign-in prompt offers trust only, because the
+  page's request has already gone out unsigned by the time you answer.
+- **Readable signing requests.** The approval window names the kind of event
+  (public note, relay authentication, Solid sign-in and so on), shows its main
+  tags and content, and keeps the raw event one click away.
+- **Popup tabs.** Identity, Sites and Settings are separate tabs. The identity
+  card shows your key as hex, `npub` or `did:nostr` with one-click copy, and a
+  strip shows whether the page in the current tab is trusted, with Revoke.
+- **Export and delete inside the popup.** Exporting the backup key and deleting
+  the key each have their own screen, in place of browser dialogs. The key
+  is hidden until you choose Reveal. A wrapped passkey can be removed as well
+  as replaced.
+- **Toolbar lock badge.** The icon shows `LOCK` while the key is locked.
+
 ### Changed
 
+- **Closing the approval window denies the request at once,** and Escape
+  denies in both the approval and spend windows. Approve enables after a short
+  delay, so a click meant for something else cannot land on it.
 - **Solid sign-in headers go only to sites you have approved.** Podkey used to
   decide from the server a request was going to. It now also looks at the page
   making the request: an approved site gets the header as before, and a site

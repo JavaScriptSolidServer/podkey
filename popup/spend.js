@@ -42,7 +42,7 @@ const keepalive = setInterval(() => send({ type: 'SIDESTR_KEEPALIVE', id }).catc
 
 // ---- small formatters -----------------------------------------------------
 
-const sats = (n) => `${n.toLocaleString()} sat${n === 1 ? '' : 's'}`;
+const sats = (n) => `${n.toLocaleString('en-GB')} sat${n === 1 ? '' : 's'}`;
 const short = (s, head = 12, tail = 6) => (s.length > head + tail + 1 ? `${s.slice(0, head)}…${s.slice(-tail)}` : s);
 const assetText = (a) => `${core.formatAsset(a.amount, a.decimals)} ${a.ticker}`;
 function el (tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -121,8 +121,8 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   const blocks = ex.tip().height + 1;
   const resumed = opened.fromCache;
   $('chainCheck').textContent = resumed == null
-    ? `✓ ${blocks.toLocaleString()} blocks checked by Podkey · ${mirrorNote}`
-    : `✓ ${(blocks - resumed - 1).toLocaleString()} new blocks checked by Podkey, ${(resumed + 1).toLocaleString()} from your last visit · ${mirrorNote}`;
+    ? `✓ ${blocks.toLocaleString('en-GB')} blocks checked by Podkey · ${mirrorNote}`
+    : `✓ ${(blocks - resumed - 1).toLocaleString('en-GB')} new blocks checked by Podkey, ${(resumed + 1).toLocaleString('en-GB')} from your last visit · ${mirrorNote}`;
   $('signer').textContent = short(signer, 8, 8);
   $('signer').title = signer;
   const pin = $('signerPin');
