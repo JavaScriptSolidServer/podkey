@@ -9,11 +9,12 @@ export const MIN_PASSPHRASE_LENGTH = 8;
 
 /**
  * Format a 64-char hex public key in the requested display format.
+ * Defaults to raw 64-char hex Nostr pubkey while also supporting npub and did:nostr.
  * @param {string} publicKeyHex
- * @param {'npub'|'did'|'hex'} format
+ * @param {'hex'|'npub'|'did'} format
  * @returns {{ value: string, copyLabel: string }}
  */
-export function formatIdentity (publicKeyHex, format = 'npub') {
+export function formatIdentity (publicKeyHex, format = 'hex') {
   if (typeof publicKeyHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(publicKeyHex)) {
     return { value: '', copyLabel: 'Copy public key' };
   }
@@ -21,10 +22,10 @@ export function formatIdentity (publicKeyHex, format = 'npub') {
   if (format === 'did') {
     return { value: `did:nostr:${hex}`, copyLabel: 'Copy DID' };
   }
-  if (format === 'hex') {
-    return { value: hex, copyLabel: 'Copy hex key' };
+  if (format === 'npub') {
+    return { value: hexToNpub(hex), copyLabel: 'Copy npub' };
   }
-  return { value: hexToNpub(hex), copyLabel: 'Copy npub' };
+  return { value: hex, copyLabel: 'Copy public key' };
 }
 
 /**

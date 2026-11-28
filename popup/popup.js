@@ -28,7 +28,7 @@ const DEBUG = false;
 // UI State
 let currentScreen = 'setup';
 let currentStatus = null;
-let selectedIdentityFormat = 'npub';
+let selectedIdentityFormat = 'hex';
 let activeMainTab = 'identity';
 let resetReturnScreen = 'main';
 let activeTabOrigin = null;

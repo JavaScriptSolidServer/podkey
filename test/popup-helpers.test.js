@@ -12,7 +12,15 @@ const SAMPLE_PUB = '3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa
 const SAMPLE_PRIV = '0000000000000000000000000000000000000000000000000000000000000001';
 
 describe('formatIdentity', () => {
-  it('formats npub, did:nostr, and hex with matching copy labels', () => {
+  it('defaults to 64-char hex Nostr pubkey and also formats npub and did:nostr', () => {
+    const def = formatIdentity(SAMPLE_PUB.toUpperCase());
+    assert.equal(def.value, SAMPLE_PUB);
+    assert.equal(def.copyLabel, 'Copy public key');
+
+    const hex = formatIdentity(SAMPLE_PUB.toUpperCase(), 'hex');
+    assert.equal(hex.value, SAMPLE_PUB);
+    assert.equal(hex.copyLabel, 'Copy public key');
+
     const npub = formatIdentity(SAMPLE_PUB, 'npub');
     assert.equal(npub.value, hexToNpub(SAMPLE_PUB));
     assert.equal(npub.copyLabel, 'Copy npub');
@@ -20,14 +28,10 @@ describe('formatIdentity', () => {
     const did = formatIdentity(SAMPLE_PUB, 'did');
     assert.equal(did.value, `did:nostr:${SAMPLE_PUB}`);
     assert.equal(did.copyLabel, 'Copy DID');
-
-    const hex = formatIdentity(SAMPLE_PUB.toUpperCase(), 'hex');
-    assert.equal(hex.value, SAMPLE_PUB);
-    assert.equal(hex.copyLabel, 'Copy hex key');
   });
 
   it('returns empty string for invalid public key input', () => {
-    assert.deepEqual(formatIdentity('not-hex', 'npub'), { value: '', copyLabel: 'Copy public key' });
+    assert.deepEqual(formatIdentity('not-hex', 'hex'), { value: '', copyLabel: 'Copy public key' });
   });
 });
 
