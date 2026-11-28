@@ -19,7 +19,7 @@ sidechain spends (below).
 
 | Data | Where | Notes |
 |------|-------|-------|
-| **Private key** | `chrome.storage.local`, **encrypted** | Stored only as an AES-256-GCM ciphertext, wrapped by a key derived from your passphrase with scrypt. The plaintext key is never written to disk. |
+| **Private key** | `chrome.storage.local`, **encrypted** | Stored only as an AES-256-GCM ciphertext, wrapped by a key derived from your passphrase with scrypt. The plaintext key is never written to disk. Older versions stored the key in plaintext; if one of those is still present, Podkey offers to seal it into this encrypted form and then deletes the plaintext. |
 | **Private key (unlocked)** | `chrome.storage.session`, in-memory | After you unlock with your passphrase, the decrypted key is held in memory for the browser session so signing is fast. It is cleared when the browser closes. |
 | **Public key** | `chrome.storage.local` | Your `did:nostr` identity. Not secret. |
 | **Trusted origins** | `chrome.storage.local` | The sites you have approved to sign without re-prompting, and an optional per-site auto-sign preference. You can revoke any of them from the popup. |
@@ -64,8 +64,10 @@ only time it opens connections of its own:
   `wss://nos.lol`, `wss://relay.damus.io`, `wss://relay.primal.net`,
   `wss://nostr.mom` and `wss://nostr.oxtr.dev` and asks each for the chain's
   latest signed announcement (a Nostr event of kind 33333 tagged with the chain
-  identifier). Each relay learns your **IP address**, the **chain identifier**
-  you are looking up, and when.
+  identifier), and for the profile names (kind 0 events) of the public keys the
+  spend pays or involves, so the window can show a name instead of a bare key.
+  Each relay learns your **IP address**, the **chain identifier** you are
+  looking up, the **public keys under review**, and when.
 - **The chain's mirror.** The announcement names a mirror URL. Podkey fetches
   `chain.json`, `blocks.json` and byte ranges of `blocks.dat` from it to check
   the chain before you sign. That host learns your **IP address**, which chain

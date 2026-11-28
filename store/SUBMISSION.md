@@ -38,7 +38,7 @@ higher than the one last uploaded.
 - **Detailed description:**
 
 ```
-Podkey holds one cryptographic key on your device and uses it three ways:
+Podkey holds one cryptographic key on your device and uses it for:
 
 • Nostr signing (NIP-07). Podkey puts a standard window.nostr provider on the
   page — getPublicKey, signEvent, and nip44.encrypt/decrypt — so any NIP-07
@@ -46,6 +46,9 @@ Podkey holds one cryptographic key on your device and uses it three ways:
 
 • did:nostr identity. Your public key is your did:nostr identifier, portable
   across any NIP-07-aware app.
+
+• Sidechain spends (optional, off by default). Review and sign a spend a site
+  asks you to approve.
 
 • Solid login (NIP-98). Podkey authenticates to Solid pods over NIP-98 HTTP
   auth, keyed to your did:nostr. No OAuth redirect and no identity-provider
@@ -66,7 +69,7 @@ Private by design:
 No servers, no accounts, no analytics, and nothing is collected. Sidechain
 spends are optional and off until you turn them on; only then does Podkey look
 up the chain on public Nostr relays and the chain's mirror, which learn your IP
-address and the chain you are reading. Open source under AGPL-3.0.
+address, the chain you are reading and the public keys under review. Open source under AGPL-3.0.
 
 Signing, NIP-44 and NIP-98 all run in the background service worker; web pages
 only ever see a public key, a signature, a NIP-44 payload, or an auth header.
@@ -121,7 +124,8 @@ only ever see a public key, a signature, a NIP-44 payload, or an auth header.
 > The same host access is what lets the opt-in spend window read public chain
 > data. When the user turns sidechain spends on, the extension connects to
 > public Nostr relays (nos.lol, relay.damus.io, relay.primal.net, nostr.mom,
-> nostr.oxtr.dev) for a chain's announcement and fetches block data from the
+> nostr.oxtr.dev) for a chain's announcement and the profile names of the
+> public keys under review, and fetches block data from the
 > mirror URL that announcement names; the mirror differs by chain, which is
 > another reason a fixed host list is not possible. These requests carry no
 > key, passphrase or page content.
@@ -135,7 +139,8 @@ only ever see a public key, a signature, a NIP-44 payload, or an auth header.
 Podkey does **not** collect user data and sends none to the developer. Its only
 network requests are the opt-in sidechain lookups described in the permission
 justification above (public relays and a chain mirror, to which the user's IP
-address and the chain identifier are visible, as with any web request). It has
+address, the chain identifier and the public keys under review are visible, as
+with any web request). It has
 no servers, accounts or analytics. Declarations:
 
 - Data handled: a Nostr keypair is created/held **locally** (the private key

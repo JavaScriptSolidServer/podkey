@@ -54,11 +54,16 @@ try {
   check(Boolean(worker), 'the service worker starts');
 
   const page = await browser.newPage();
-  await page.goto(url, { waitUntil: 'load' });
-  const provider = await page.waitForFunction(
-    () => typeof globalThis.nostr?.getPublicKey === 'function',
-    { timeout: TIMEOUT }
-  ).then(() => true, () => false);
+  // Scripts registered at run time on first install can land after the first
+  // navigation, so reload a couple of times before calling it a failure.
+  let provider = false;
+  for (let attempt = 0; attempt < 3 && !provider; attempt++) {
+    await page.goto(url, { waitUntil: 'load' });
+    provider = await page.waitForFunction(
+      () => typeof globalThis.nostr?.getPublicKey === 'function',
+      { timeout: attempt === 2 ? TIMEOUT : 5000 }
+    ).then(() => true, () => false);
+  }
   check(provider, 'window.nostr.getPublicKey exists on a local http page');
 } catch (e) {
   console.error(e);
