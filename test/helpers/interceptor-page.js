@@ -128,6 +128,7 @@ export async function makePage ({ state = { nip98: true, sidestr: false }, worke
     XMLHttpRequest: FakeXHR,
     crypto: webcrypto,
     CustomEvent, Headers, Request, Response, URL, DOMException, TextEncoder,
+    ProgressEvent: class ProgressEvent extends Event {},
     Blob, URLSearchParams, ArrayBuffer, Uint8Array, Array, Object, ReadableStream, FormData,
     console, setTimeout, clearTimeout
   };

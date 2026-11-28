@@ -114,12 +114,15 @@ chrome.runtime.onInstalled.addListener(async () => {
     console.log('[Podkey] Keypair already exists');
   }
 
-  await clearSolidHostTrust();
   await syncScripts();
+  await clearSolidHostTrust();
   await updateActionBadge();
 });
 
-chrome.runtime.onStartup?.addListener(() => { syncScripts(); updateActionBadge(); });
+chrome.runtime.onStartup?.addListener(() => { updateActionBadge(); });
+// On every worker start, not only install and browser start: re-enabling the
+// extension fires neither, and without its scripts Podkey is on no site.
+syncScripts();
 chrome.storage?.onChanged?.addListener((changes, area) => {
   if ((area === 'session' && 'podkey_private_key' in changes) ||
       (area === 'local' && ('podkey_vault' in changes || 'podkey_passkey' in changes))) {
@@ -454,7 +457,9 @@ async function pushPageStatesOnce () {
     // it may be holding "nip98 true" it can no longer use, never the reverse.
     if (known?.origin === origin ? known.key === key : !state.nip98) continue;
     try {
-      await chrome.tabs.sendMessage(tab.id, { type: 'PAGE_STATE', ...state }, { frameId: 0 });
+      // The tab may have moved on since its URL was read; the bridge drops a
+      // state that names another site.
+      await chrome.tabs.sendMessage(tab.id, { type: 'PAGE_STATE', origin, ...state }, { frameId: 0 });
       pageStates.set(tab.id, { origin, key });
     } catch {
       // The tab has no bridge (a page Podkey is switched off for, or still loading).

@@ -184,7 +184,7 @@ describe('PAGE_HELLO and PAGE_STATE', () => {
     sent.length = 0;
 
     await send({ type: 'LOCK_VAULT' }, UI);
-    assert.deepEqual(sent, [{ tabId: 7, message: { type: 'PAGE_STATE', nip98: false, sidestr: false }, options: { frameId: 0 } }]);
+    assert.deepEqual(sent, [{ tabId: 7, message: { type: 'PAGE_STATE', origin, nip98: false, sidestr: false }, options: { frameId: 0 } }]);
 
     sent.length = 0;
     await send({ type: 'SET_SITE_TRUSTED', origin, trusted: true }, UI);

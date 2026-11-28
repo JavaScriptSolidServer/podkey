@@ -68,7 +68,7 @@ describe('syncContentScripts', () => {
     assert.equal(registry.size, 3);
     assert.deepEqual(calls.filter((c) => c !== 'get'), ['register', 'update']);
     for (const s of registry.values()) {
-      assert.deepEqual(s.excludeMatches, ['http://localhost:3000/*', 'https://off.test/*']);
+      assert.deepEqual(s.excludeMatches, ['http://localhost/*', 'https://off.test/*'], 'match patterns take no port');
     }
     await syncContentScripts([]);
     for (const s of registry.values()) assert.deepEqual(s.excludeMatches, []);
@@ -113,5 +113,32 @@ describe('manifest', () => {
   it('asks for what dynamic registration, idle lock and alarms need', () => {
     for (const p of ['storage', 'scripting', 'idle', 'alarms']) assert.ok(manifest.permissions.includes(p), p);
     assert.equal(manifest.minimum_chrome_version, '111');
+  });
+});
+
+describe('syncContentScripts when Chrome rejects the patterns', () => {
+  it('registers without exclusions, so Podkey is never left on no site', async () => {
+    const calls = [];
+    const saved = globalThis.chrome;
+    globalThis.chrome = {
+      scripting: {
+        getRegisteredContentScripts: async () => [],
+        updateContentScripts: async () => {},
+        registerContentScripts: async (scripts) => {
+          calls.push(scripts.map((s) => s.excludeMatches));
+          if (scripts.some((s) => s.excludeMatches.length)) throw new Error('Invalid match pattern');
+        }
+      }
+    };
+    const error = console.error;
+    console.error = () => {};
+    try {
+      await syncContentScripts(['https://off.test']);
+    } finally {
+      console.error = error;
+      globalThis.chrome = saved;
+    }
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], [[], [], []]);
   });
 });

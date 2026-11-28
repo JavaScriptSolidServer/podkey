@@ -123,16 +123,23 @@ function applyPageState (state) {
 // The worker pushes a fresh answer whenever it changes.
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender?.id !== chrome.runtime.id || message?.type !== 'PAGE_STATE') return;
+  // Addressed to the site the tab showed when the worker looked; not ours if it has moved on.
+  if (message.origin !== window.location.origin) return;
   applyPageState(message);
 });
 
-// And this asks for the first one.
-try {
-  Promise.resolve(chrome.runtime.sendMessage({ type: 'PAGE_HELLO' }))
-    .then(applyPageState)
-        // A failed hello is not by itself a dead context: only latch on the real thing.
-    .catch((error) => { if (/Extension context invalidated/i.test(error?.message)) disablePodkeyOnDeadContext(); });
-} catch { /* the context is already gone: the interceptor stays on its defaults */ }
+// And this asks: on load, and again when the page comes back from the
+// back-forward cache, where it heard none of the pushes sent meanwhile.
+function sayHello () {
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'PAGE_HELLO' }))
+      .then(applyPageState)
+      // A failed hello is not by itself a dead context: only latch on the real thing.
+      .catch((error) => { if (/Extension context invalidated/i.test(error?.message)) disablePodkeyOnDeadContext(); });
+  } catch { /* the context is already gone: the interceptor stays on its defaults */ }
+}
+sayHello();
+window.addEventListener('pageshow', (event) => { if (event.persisted && podkeyContextValid) sayHello(); });
 
 // Allowed message types that can be forwarded to the background script
 const ALLOWED_TYPES = new Set([

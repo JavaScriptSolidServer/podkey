@@ -189,6 +189,11 @@ import {
     }
     if (!href) return originalFetch.call(this, input, init);
     if (DEBUG) console.log('[Podkey] fetch() intercepted:', href, method);
+    // Signing is off for this page: nothing to add, retry or copy.
+    if (state && !state.nip98) {
+      noticeOnce(new URL(href).origin);
+      return originalFetch.call(this, input, init);
+    }
 
     const body = describeBody(input, init);
     // Cloned before anything is sent: a send, or `new Request(input, init)`,
@@ -305,8 +310,16 @@ import {
   // and the request would still go out afterwards.
   XMLHttpRequest.prototype.abort = function () {
     const info = xhrInfo.get(this);
+    const waiting = !!(info && info.pending && !info.cancelled);
     if (info) info.cancelled = true;
-    return originalXHRAbort.apply(this, arguments);
+    const result = originalXHRAbort.apply(this, arguments);
+    // The page has called send(), so it expects what abort() does after a
+    // send; the native abort sees an unsent request and fires nothing.
+    if (waiting) {
+      this.dispatchEvent(new ProgressEvent('abort'));
+      this.dispatchEvent(new ProgressEvent('loadend'));
+    }
+    return result;
   };
 
   // send() must stay synchronous for the cases where it can: synchronous XHR

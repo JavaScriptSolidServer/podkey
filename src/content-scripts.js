@@ -31,7 +31,8 @@ function excludeMatchesFor (disabledOrigins) {
     try {
       const url = new URL(origin);
       if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin === origin) {
-        patterns.add(`${url.protocol}//${url.host}/*`);
+        // Match patterns take no port, so a site is left out on every port.
+        patterns.add(`${url.protocol}//${url.hostname}/*`);
       }
     } catch { /* not an origin */ }
   }
@@ -45,7 +46,18 @@ let queue = Promise.resolve();
 async function sync (disabledOrigins) {
   const scripting = globalThis.chrome?.scripting;
   if (!scripting?.registerContentScripts) return;
-  const excludeMatches = excludeMatchesFor(disabledOrigins);
+  try {
+    await register(scripting, excludeMatchesFor(disabledOrigins));
+  } catch (error) {
+    // Chrome rejects the whole call over one pattern it dislikes, which would
+    // leave Podkey on no site at all. Being on everywhere is the lesser fault:
+    // the worker still refuses every request from a switched-off site.
+    console.error('[Podkey] Could not leave out switched-off sites:', error);
+    await register(scripting, []);
+  }
+}
+
+async function register (scripting, excludeMatches) {
   const wanted = SCRIPTS.map((script) => ({
     ...script,
     matches: ['<all_urls>'],

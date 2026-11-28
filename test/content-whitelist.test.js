@@ -203,16 +203,24 @@ describe('bridge: state', () => {
   it('PAGE_STATE from the extension sets the attribute and re-dispatches podkey-state', async () => {
     const seen = [];
     bus.addEventListener('podkey-state', (e) => seen.push(e.detail));
-    pushState({ type: 'PAGE_STATE', nip98: false, sidestr: true }, { id: 'ext-id' });
+    pushState({ type: 'PAGE_STATE', origin: ORIGIN, nip98: false, sidestr: true }, { id: 'ext-id' });
     assert.equal(attributes['data-podkey-sidestr'], 'on');
     assert.deepEqual({ ...seen[0] }, { nip98: false, sidestr: true });
+  });
+
+  it('ignores PAGE_STATE addressed to another site', () => {
+    const seen = [];
+    bus.addEventListener('podkey-state', (e) => seen.push(e.detail));
+    pushState({ type: 'PAGE_STATE', origin: 'https://elsewhere.test', nip98: true, sidestr: true }, { id: 'ext-id' });
+    pushState({ type: 'PAGE_STATE', nip98: true, sidestr: true }, { id: 'ext-id' });
+    assert.equal(seen.length, 0);
   });
 
   it('ignores PAGE_STATE from any other sender, and malformed pushes', () => {
     const seen = [];
     bus.addEventListener('podkey-state', (e) => seen.push(e.detail));
-    pushState({ type: 'PAGE_STATE', nip98: true, sidestr: true }, { id: 'other-ext' });
-    pushState({ type: 'PAGE_STATE', nip98: 'yes', sidestr: true }, { id: 'ext-id' });
+    pushState({ type: 'PAGE_STATE', origin: ORIGIN, nip98: true, sidestr: true }, { id: 'other-ext' });
+    pushState({ type: 'PAGE_STATE', origin: ORIGIN, nip98: 'yes', sidestr: true }, { id: 'ext-id' });
     pushState({ type: 'SOMETHING_ELSE', nip98: true, sidestr: true }, { id: 'ext-id' });
     assert.equal(seen.length, 0);
   });

@@ -217,9 +217,12 @@ describe('XHR', () => {
     try {
       const page = await makePage();
       const xhr = page.xhr();
+      const fired = [];
+      for (const type of ['abort', 'loadend']) xhr.addEventListener(type, () => fired.push(type));
       xhr.open('GET', 'https://pod.test/a');
       xhr.send();
       xhr.abort();
+      assert.deepEqual(fired, ['abort', 'loadend'], 'the page hears what abort() after send() fires');
       await settle();
       assert.equal(page.sends.length, 0, 'the aborted request never goes out');
       assert.deepEqual(unhandled, []);
