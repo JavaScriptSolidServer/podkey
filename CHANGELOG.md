@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-11-28
+
+### Added
+
+- **Turn Podkey off for a site.** The popup's strip for the current tab can
+  switch Podkey off there: the page gets no `window.nostr` and no signing.
+  Reload the tab to apply. The same strip can trust the site directly.
+- **Auto-lock.** Podkey locks when the screen locks and after 30 minutes
+  without the key being used. Locking cancels any open approval.
+- **Sealing an old unencrypted key.** If a very old Podkey left a key
+  unencrypted on disk, the popup now says so, offers to export it and seals it
+  under a passphrase. The unencrypted copy is removed only once the sealed one
+  reads back, and Reset removes it too.
+- **Tagged releases.** Pushing a `v*` tag builds a zip of the extension and
+  attaches it to a GitHub release with its SHA-256.
+
+### Changed
+
+- **Exporting the key asks for your passphrase first,** or for your passkey if
+  the key is derived from one.
+- **Sites you have not approved learn less.** They get the same answer whether
+  Podkey is locked or has no key, cannot open the unlock window, and are
+  asked about Solid sign-in only for the well-known Solid hosts, never because
+  of what is in your own trusted list. Podkey adds no round trip and hashes no
+  request body on such a site.
+- **Approval prompts come one at a time per site,** with a 30 second pause
+  after a no. "Approve once" trusts nothing; only the tick-box does. The key is
+  read after you approve, so locking in the meantime stops the signature.
+- **Pages can no longer detect Podkey by its files.** The page scripts are
+  registered when the extension starts and nothing is web-accessible. Podkey
+  now needs Chrome 111 or later, and its storage is closed to page scripts.
+- **New vaults use a stronger scrypt setting** (N=2^17); existing vaults open
+  as before. Passphrase length counts characters, not UTF-16 units.
+- **Sidechain spends are refused at once while the setting is off,** without
+  opening a window; turn them on in Podkey's settings. One spend per site can
+  be open at a time, and a locked Podkey opens its unlock window only for a
+  site you trust.
+- **The first spend on a chain shows the signer's full key,** and an
+  announcement whose latest block the mirror does not hold is refused. Chain
+  mirrors must be public `https` addresses.
+- **A payee's self-chosen name is shown beneath their key,** not in place of
+  it, and hidden or direction-changing characters are removed from names and
+  notes.
+- **Sidechain hashing and signature checks use the noble libraries** in place
+  of the engine's built-in code. Address and base64 encoding use
+  `@scure/base`.
+- The privacy policy and store text describe the opt-in sidechain lookups and
+  everything Podkey stores. Development dependencies are updated, CI actions
+  are pinned to commits, and a browser smoke test runs in CI.
+
+### Fixed
+
+- **Podkey no longer alters the options or headers a page passes to
+  `fetch`.** A `Request`'s own headers are kept when it is signed, and a
+  `Request` that already carries `Authorization` is left alone ([#5]).
+- **A `Request` retried after a 401 is sent as the same request,** with its
+  method, body and headers, in place of a bare GET ([#9]).
+- **Relative URLs are signed,** and a URL's fragment is left out of the token.
+- **Synchronous XHR works again,** and aborting a request before it is sent no
+  longer raises an error.
+- **A site that refuses signed requests is remembered for the page,** for XHR
+  as well as fetch, so later requests to it go unsigned.
+- **A sidechain transaction that puts sats into a record output shows a burn
+  warning** and lists the amount under Sending.
+- **Events with malformed fields are refused** in place of being signed with an
+  id that does not match. NIP-44 decryption rejects over-long input.
+- **Setting up a passkey undoes itself on any failure.**
+- Long site addresses wrap in full in the approval window.
+
 ## [0.0.12] - 2026-11-28
 
 ### Added
@@ -338,3 +407,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.0.5]: https://github.com/JavaScriptSolidServer/podkey/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/JavaScriptSolidServer/podkey/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/JavaScriptSolidServer/podkey/compare/v0.0.2...v0.0.3
+[#5]: https://github.com/JavaScriptSolidServer/podkey/issues/5
+[#9]: https://github.com/JavaScriptSolidServer/podkey/issues/9

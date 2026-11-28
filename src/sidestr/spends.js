@@ -45,7 +45,7 @@ export function createSpends ({ storage = globalThis.chrome?.storage?.local, ens
       // fail closed: spends are off unless the settings say they are on
       const enabled = storage ? (await loadSettings(storage)).enabled : false;
       if (!enabled) throw new SpendError('unsupported', "Sidechain spends are turned off in Podkey. Turn them on under Sidechain spends in Podkey's settings, then ask again.");
-      try { await ensureUnlocked(); } catch (e) { throw new SpendError('unavailable', e.message); }
+      try { await ensureUnlocked(origin); } catch (e) { throw new SpendError('unavailable', e.message); }
       const keypair = await getKeypair();
       if (!keypair || !/^[0-9a-f]{64}$/.test(keypair.publicKey ?? '')) throw new SpendError('unavailable', 'No key in Podkey');
       const id = randomId();

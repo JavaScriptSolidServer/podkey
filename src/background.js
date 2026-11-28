@@ -522,7 +522,13 @@ async function askConsent (origin, action, eventPreview, options) {
  * person confirms. See src/sidestr/spends.js.
  */
 const spends = createSpends({
-  ensureUnlocked: () => ensureUnlocked(),
+  // A locked Podkey opens its unlock window only for a site the person trusts;
+  // any other site is told to ask again once Podkey is unlocked.
+  ensureUnlocked: async (origin) => {
+    if (await hasKeypair()) return;
+    if (!(await isTrustedOrigin(origin))) throw new Error('Podkey could not use your key. Open Podkey to unlock it or set one up, then try again.');
+    await ensureUnlocked();
+  },
   getKeypair: () => useKeypair(),
   signSighashes,
   openWindow: (id) => new Promise((resolve, reject) => {

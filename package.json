@@ -1,6 +1,6 @@
 {
   "name": "podkey",
-  "version": "0.0.12",
+  "version": "0.0.13",
   "description": "did:nostr and Solid authentication extension - NIP-07 provider for decentralized identity",
   "type": "module",
   "scripts": {
