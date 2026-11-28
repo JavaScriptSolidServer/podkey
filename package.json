@@ -8,7 +8,8 @@
     "build": "npm run bundle",
     "bundle": "node scripts/bundle.js",
     "test": "node --test test/*.test.js",
-    "lint": "eslint src/ popup/ scripts/ test-page/"
+    "lint": "eslint src/ popup/ scripts/ test-page/ test/",
+    "smoke": "node test/smoke/smoke.js"
   },
   "keywords": [
     "nostr",
@@ -40,9 +41,10 @@
   },
   "devDependencies": {
     "esbuild": "^0.27.2",
-    "eslint": "^8.56.0"
+    "eslint": "^8.56.0",
+    "puppeteer-core": "^25.19.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20"
   }
 }

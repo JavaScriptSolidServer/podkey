@@ -125,13 +125,13 @@
       <li><strong>Encrypted at rest.</strong> The private key is stored only as an AES-256-GCM ciphertext in extension storage, wrapped by a scrypt-derived key from your passphrase.</li>
       <li><strong>Unlocked in memory.</strong> On unlock the decrypted key is cached for the browser session for fast signing, then cleared when the browser closes. It is never copied to the page.</li>
       <li><strong>Signing stays in the worker.</strong> Signing, NIP-44 and NIP-98 run in the background service worker; the page only ever sees a public key, signature, ciphertext, or auth header.</li>
-      <li><strong>No telemetry.</strong> Podkey makes no network requests of its own and collects nothing. See the <a href="privacy.html">privacy policy</a>.</li>
+      <li><strong>No telemetry.</strong> Podkey collects nothing and has no servers. Its only network requests are the opt-in sidechain spend lookups (public Nostr relays and the chain's mirror), off until you turn them on. See the <a href="privacy.html">privacy policy</a>.</li>
     </ul>
   </section>
 
   <section id="install">
     <h2>Install</h2>
-    <p style="color:var(--muted)">Download the build: open the <a href="https://github.com/JavaScriptSolidServer/podkey/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess">latest successful build of <code>main</code></a>, click the top run, and download <strong>podkey-extension</strong> under <em>Artifacts</em> (signed in to GitHub; each build is kept for 90 days). Unzip it, open <code>chrome://extensions</code>, enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the folder containing <code>manifest.json</code>. Pin the 🔑 icon, then generate or import a key and set an encryption passphrase.</p>
+    <p style="color:var(--muted)">Download the build: open the <a href="https://github.com/JavaScriptSolidServer/podkey/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess">latest successful build of <code>main</code></a>, click the top run, and download <strong>podkey-extension</strong> under <em>Artifacts</em> (signed in to GitHub; each build is kept for 90 days). Unzip it, open <code>chrome://extensions</code>, enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the folder containing <code>manifest.json</code>. Pin the 🔑 icon, then generate or import a key and set an encryption passphrase.</p>
     <p style="color:var(--muted)">To update, replace that same folder's contents with a newer build and reload Podkey in <code>chrome://extensions</code>; a different folder starts a fresh Podkey with no key.</p>
     <p style="color:var(--muted)">Or from source:</p>
     <pre><code>git clone https://github.com/JavaScriptSolidServer/podkey.git
