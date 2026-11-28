@@ -46,6 +46,7 @@ const captured = { onMessage: null };
 
 global.chrome = {
   runtime: {
+    id: 'podkey-test',
     onInstalled: { addListener: () => {} },
     onMessage: { addListener: (fn) => { captured.onMessage = fn; } },
     lastError: null
@@ -63,7 +64,7 @@ global.chrome = {
 // imported separately for seeding; they share the same chrome mock instance.
 await import('../src/background.js');
 const { generateKeypair } = await import('../src/crypto.js');
-const { storeKeypair, addTrustedOrigin, setAutoSign } = await import('../src/storage.js');
+const { storeKeypair, addTrustedOrigin, setAutoSign, isTrustedOrigin } = await import('../src/storage.js');
 
 const onMessage = captured.onMessage;
 
@@ -76,8 +77,14 @@ const onMessage = captured.onMessage;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Send a message to the background and return a promise of sendResponse(). */
-function send (message) {
-  return new Promise((resolve) => { onMessage(message, {}, resolve); });
+// The background takes the asking page from Chrome's sender, so each test
+// message's `origin` becomes the sender's origin (top frame), as a content
+// script on that page would report it.
+const pageSender = (origin) => ({ id: 'podkey-test', origin, url: `${origin}/`, frameId: 0 });
+const EXT_UI_SENDER = { id: 'podkey-test', url: 'chrome-extension://podkey-test/popup/approve.html' };
+
+function send (message, sender = pageSender(message.origin)) {
+  return new Promise((resolve) => { onMessage(message, sender, resolve); });
 }
 
 /** Read the requestId out of the most recently opened approval popup URL. */
@@ -89,7 +96,7 @@ function lastRequestId () {
 
 /** Resolve a pending prompt by sending the popup's APPROVE_SIGNING message. */
 function respond (requestId, approved) {
-  onMessage({ type: 'APPROVE_SIGNING', requestId, approved }, {}, () => {});
+  onMessage({ type: 'APPROVE_SIGNING', requestId, approved }, EXT_UI_SENDER, () => {});
 }
 
 const SOLID_EVENT = { kind: 27235, created_at: 1700000000, tags: [['u', 'https://pod.test/']], content: '' };
@@ -242,5 +249,60 @@ describe('trusted-origin auto-path (general signer)', () => {
     const second = await send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: 'https://new.test' });
     assert.equal(windowsCreated.length, 1, 'origin became trusted; no second popup');
     assert.equal(second.kind, 1);
+  });
+});
+
+describe('the asking page is the one Chrome reports', () => {
+  let keypair;
+
+  beforeEach(async () => {
+    for (const k of Object.keys(stores.local)) delete stores.local[k];
+    for (const k of Object.keys(stores.session)) delete stores.session[k];
+    windowsCreated.length = 0;
+    keypair = await generateKeypair();
+    await storeKeypair(keypair.privateKey, keypair.publicKey);
+  });
+
+  it('ignores an origin written into the message', async () => {
+    await addTrustedOrigin('https://trusted.test');
+    // an untrusted page claiming to be the trusted one still gets a prompt, in its own name
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://trusted.test' }, pageSender('https://evil.test'));
+    await flush();
+    assert.equal(windowsCreated.length, 1);
+    assert.equal(new URL('https://x/' + windowsCreated[0].url).searchParams.get('origin'), 'https://evil.test');
+    respond(lastRequestId(), false);
+    assert.match((await pending).error, /denied/i);
+  });
+
+  it('refuses a sub-frame, an opaque origin and a non-web page', async () => {
+    await addTrustedOrigin('https://trusted.test');
+    await addTrustedOrigin('null');
+    for (const sender of [
+      { origin: 'https://trusted.test', url: 'https://trusted.test/', frameId: 3 },
+      { origin: 'null', url: 'https://trusted.test/sandboxed', frameId: 0 },
+      { origin: 'file://', url: 'file:///tmp/page.html', frameId: 0 },
+      {}
+    ]) {
+      const res = await send({ type: 'GET_PUBLIC_KEY' }, sender);
+      assert.match(res.error, /top-level page/);
+    }
+    assert.equal(windowsCreated.length, 0);
+  });
+
+  it('a page cannot answer its own prompt', async () => {
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://evil.test' });
+    await flush();
+    const requestId = lastRequestId();
+    onMessage({ type: 'APPROVE_SIGNING', requestId, approved: true }, pageSender('https://evil.test'), () => {});
+    await flush();
+    assert.equal(await isTrustedOrigin('https://evil.test'), false);
+    respond(requestId, false);
+    assert.match((await pending).error, /denied/i);
+  });
+
+  it('has no conversation-key message', async () => {
+    await addTrustedOrigin('https://trusted.test');
+    const res = await send({ type: 'NIP44_GET_CONVERSATION_KEY', pubkey: keypair.publicKey, origin: 'https://trusted.test' });
+    assert.match(res.error, /Unknown message type/);
   });
 });

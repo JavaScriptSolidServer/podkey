@@ -7,8 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Solid sign-in headers go only to sites you have approved.** Podkey used to
+  decide from the server a request was going to. It now also looks at the page
+  making the request: an approved site gets the header as before, and a site
+  you have not approved gets none and the usual approval window opens. Saying
+  yes trusts that site like any other approval. This includes a pod's own
+  pages: the first requests go unsigned, so reload the page after approving.
+  A site you turn down is not asked about again until the browser has been
+  idle for a while or restarts.
+- **A well-known Solid host is signed in to, not trusted.** Reaching
+  `solidcommunity.net`, `solid.social`, `inrupt.net` or `solidweb.org` with
+  auto-sign on no longer adds the host to Trusted sites. Entries for those
+  hosts already in your list are removed once when the extension updates,
+  because the ones added automatically cannot be told from ones you approved.
+  A site there that you do use will ask again.
+- **The asking site is the one Chrome reports.** Requests are answered for the
+  top-level page of an http(s) site; `file:` pages and sandboxed pages are
+  refused. Only Podkey's own windows can answer a prompt, and the unused
+  conversation-key message is gone.
+
 ### Fixed
 
+- **The NIP-98 `method` tag matches the method the browser sends.** `get`,
+  `post`, `put`, `delete`, `head` and `options` are upper-cased, as the browser
+  does; any other method is written as given. A body hash that is not a
+  SHA-256 hex digest is left out.
 - **Public files load again when you're logged in (#33).** Podkey's NIP-98
   header makes a cross-origin request need a CORS preflight, and hosts that
   don't answer preflights, such as GitHub Pages, failed the fetch outright. A

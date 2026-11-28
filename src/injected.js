@@ -162,8 +162,7 @@ window.addEventListener('podkey-request', async (event) => {
     // Forward to background script with only validated fields
     const response = await chrome.runtime.sendMessage({
       type,
-      ...safeData,
-      origin: window.location.origin
+      ...safeData
     });
 
     // Check for Chrome extension errors

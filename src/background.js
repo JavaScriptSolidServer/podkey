@@ -8,8 +8,7 @@ import { createSpends } from './sidestr/spends.js';
 import {
   getConversationKey,
   encrypt as nip44Encrypt,
-  decrypt as nip44Decrypt,
-  bytesToHex as nip44BytesToHex
+  decrypt as nip44Decrypt
 } from './nip44.js';
 import {
   storeKeypair,
@@ -19,6 +18,8 @@ import {
   clearSessionKey,
   isTrustedOrigin,
   addTrustedOrigin,
+  removeTrustedOrigin,
+  getTrustedOrigins,
   getAutoSign
 } from './storage.js';
 import { createVault, unlockVault, hasVault } from './vault.js';
@@ -42,7 +43,23 @@ chrome.runtime.onInstalled.addListener(async () => {
   } else {
     console.log('[Podkey] Keypair already exists');
   }
+
+  await clearSolidHostTrust();
 });
+
+// Up to 0.0.11, signing in to a well-known Solid host also added it to Trusted
+// sites, which let pages on that host use the key. Those entries cannot be told
+// from ones the person approved, so they are all removed, once; a site the
+// person does use simply asks again.
+const SOLID_TRUST_CLEARED = 'podkey_solid_trust_cleared';
+async function clearSolidHostTrust () {
+  const { [SOLID_TRUST_CLEARED]: done } = await chrome.storage.local.get([SOLID_TRUST_CLEARED]);
+  if (done) return;
+  for (const origin of Object.keys(await getTrustedOrigins())) {
+    if (isLikelySolidServer(origin)) await removeTrustedOrigin(origin);
+  }
+  await chrome.storage.local.set({ [SOLID_TRUST_CLEARED]: true });
+}
 
 // Pending signing approval promises: requestId -> resolve function
 const pendingApprovals = new Map();
@@ -51,6 +68,7 @@ const pendingApprovals = new Map();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Handle signing approval responses from the approve popup
   if (message.type === 'APPROVE_SIGNING') {
+    if (!isExtensionUiSender(sender)) return; // only the approval window answers a prompt
     const resolve = pendingApprovals.get(message.requestId);
     if (resolve) {
       pendingApprovals.delete(message.requestId);
@@ -113,13 +131,38 @@ function isExtensionUiSender (sender) {
   return from.startsWith(ownOrigin);
 }
 
-async function handleMessage (message, sender) {
-  const { type, origin } = message;
+// What a page may ask for through the content script. Each is answered for the
+// page Chrome says sent it.
+const PAGE_TYPES = new Set([
+  'GET_PUBLIC_KEY',
+  'SIGN_EVENT',
+  'NIP44_ENCRYPT',
+  'NIP44_DECRYPT',
+  'SIDESTR_SIGN_TRANSACTION'
+]);
 
-  if (DEBUG) console.log('[Podkey] Message received:', type, 'from', origin || 'popup');
+// The page behind a request is the one Chrome reports for the sending frame,
+// never anything written into the message. Top frame and http(s) only: the
+// opaque "null" origin is shared by every sandboxed and file page. A page being
+// prerendered is a top-level page whose frame Chrome has not numbered 0 yet.
+function senderOrigin (sender) {
+  if (!sender) return null;
+  if (sender.frameId !== 0 && sender.documentLifecycle !== 'prerender') return null;
+  return /^https?:\/\//.test(sender.origin || '') ? sender.origin : null;
+}
+
+async function handleMessage (message, sender) {
+  const { type } = message;
+
+  if (DEBUG) console.log('[Podkey] Message received:', type);
 
   if (EXTENSION_UI_ONLY_TYPES.has(type) && !isExtensionUiSender(sender)) {
     throw new Error(`${type} is not allowed from web content`);
+  }
+
+  const origin = senderOrigin(sender);
+  if (PAGE_TYPES.has(type) && !origin) {
+    throw new Error('Podkey only answers the top-level page of an http(s) site');
   }
 
   switch (type) {
@@ -153,11 +196,8 @@ async function handleMessage (message, sender) {
     case 'NIP44_DECRYPT':
       return await handleNip44Decrypt(message.pubkey, message.ciphertext, origin);
 
-    case 'NIP44_GET_CONVERSATION_KEY':
-      return await handleNip44GetConversationKey(message.pubkey, origin);
-
     case 'SIDESTR_SIGN_TRANSACTION':
-      return await spends.request({ chain: message.chain, tx: message.tx }, pageOrigin(sender, origin));
+      return await spends.request({ chain: message.chain, tx: message.tx }, origin);
 
     case 'SIDESTR_REQUEST':
       return spends.describe(message.id);
@@ -175,6 +215,7 @@ async function handleMessage (message, sender) {
 
     case 'CREATE_NIP98_AUTH_HEADER':
       return await createNip98AuthHeader(
+        origin,
         message.url,
         message.method,
         message.body,
@@ -209,14 +250,6 @@ const spends = createSpends({
 
 // Closing the spend window rejects the spend. (Guarded: the unit tests' chrome stub has no windows API.)
 chrome.windows?.onRemoved?.addListener((windowId) => spends.windowClosed(windowId));
-
-// The origin shown for a spend is the one Chrome reports for the sending
-// frame, not anything the page wrote into the message.
-function pageOrigin (sender, claimed) {
-  if (sender?.origin && sender.origin !== 'null') return sender.origin;
-  try { if (sender?.url) return new URL(sender.url).origin; } catch { /* not a URL: fall back */ }
-  return claimed;
-}
 
 /**
  * Coalesce concurrent unlock requests behind a SINGLE passphrase prompt.
@@ -458,24 +491,6 @@ async function handleNip44Decrypt (peerPubkey, ciphertext, origin) {
 }
 
 /**
- * NIP-44 (v2) conversation key derivation (hex). Some apps call this sub-API to
- * cache the key client-side; we still derive it in the background so the raw
- * private key stays here.
- * @param {string} peerPubkey - 64-char hex peer public key
- * @param {string} origin - requesting page origin
- * @returns {Promise<string>} 64-char hex conversation key
- */
-async function handleNip44GetConversationKey (peerPubkey, origin) {
-  if (typeof peerPubkey !== 'string') {
-    throw new Error('nip44.getConversationKey requires a pubkey string');
-  }
-
-  const keypair = await resolveKeypairForEncryption(origin, 'derive a NIP-44 conversation key');
-  const conversationKey = getConversationKey(keypair.privateKey, peerPubkey);
-  return nip44BytesToHex(conversationKey);
-}
-
-/**
  * Generate a new keypair, seal it under the passphrase, and unlock the session.
  */
 async function handleGenerateKeypair (passphrase) {
@@ -656,13 +671,6 @@ function encodeNip98Header (signedEvent) {
 
 
 /**
- * Create NIP-98 auth header for a request (called from content script)
- * @param {string} url - Request URL
- * @param {string} method - HTTP method
- * @param {string|ArrayBuffer|Blob|null} body - Request body
- * @returns {Promise<string>} Authorization header value
- */
-/**
  * Check if an origin is likely a Solid server
  * @param {string} origin - Origin to check
  * @returns {boolean}
@@ -687,40 +695,58 @@ function isLikelySolidServer (origin) {
   );
 }
 
-async function createNip98AuthHeader (url, method, body = null, bodyHash = null) {
+// Fetch and XHR upper-case these six before sending; any other method goes out
+// as the page wrote it, and the `method` tag has to match what is sent.
+const NORMALISED_METHODS = /^(?:delete|get|head|options|post|put)$/i;
+
+// Sites asked since this worker started whether they may sign the person in:
+// one open prompt per site, and a "no" is not asked again until a restart.
+const nip98Asked = new Set();
+
+function askToAuthenticate (caller) {
+  if (nip98Asked.has(caller)) return;
+  nip98Asked.add(caller);
+  showPermissionPrompt(caller, 'sign you in to Solid servers and use your key')
+    .then((allowed) => (allowed ? addTrustedOrigin(caller).then(() => nip98Asked.delete(caller)) : null))
+    .catch(() => {});
+}
+
+/**
+ * Create a NIP-98 auth header for a page's request (asked for by the content script)
+ * @param {string|null} caller - Origin of the asking page, as Chrome reports it
+ * @param {string} url - Request URL
+ * @param {string} method - HTTP method
+ * @param {string|ArrayBuffer|Blob|null} body - Request body
+ * @param {string|null} bodyHash - SHA-256 of the body, hex, computed in the page
+ * @returns {Promise<string|null>} Authorization header value, or null for no header
+ */
+async function createNip98AuthHeader (caller, url, method, body = null, bodyHash = null) {
   try {
-    // Check if we should add auth
-    const origin = new URL(url).origin;
-    const trusted = await isTrustedOrigin(origin);
-    const autoSign = await getAutoSign();
-    const keyExists = await hasKeypair();
-    const isSolid = isLikelySolidServer(origin);
+    const target = new URL(url);
+    if (!caller || !/^https?:$/.test(target.protocol) || typeof method !== 'string' || !method) return null;
+    const verb = NORMALISED_METHODS.test(method) ? method.toUpperCase() : method;
 
-    if (DEBUG) console.log('[Podkey] NIP-98 auth check:', { url, origin, keyExists, trusted, autoSign, isSolid });
+    // The same reads for every request, then no more waiting before a refusal:
+    // how long "no" takes must not tell a page which servers the person uses.
+    const [hasKey, autoSign, trusted] = await Promise.all([hasKeypair(), getAutoSign(), getTrustedOrigins()]);
+    if (!hasKey || !autoSign) return null;
 
-    if (!keyExists) {
-      if (DEBUG) console.log('[Podkey] No keypair found, skipping NIP-98 auth');
-      return null;
-    }
+    // Podkey signs in to servers the person trusts and to the well-known Solid
+    // hosts. Being signed in to is not trust: a server gains nothing else by it.
+    if (!Object.hasOwn(trusted, target.origin) && !isLikelySolidServer(target.origin)) return null;
 
-    // For Solid servers, auto-trust on first use if auto-sign is enabled
-    if (!trusted && isSolid && autoSign) {
-      if (DEBUG) console.log('[Podkey] Auto-trusting Solid server:', origin);
-      await addTrustedOrigin(origin);
-    } else if (!trusted) {
-      if (DEBUG) console.log('[Podkey] Origin not trusted, skipping NIP-98 auth');
-      return null;
-    }
-
-    if (!autoSign) {
-      if (DEBUG) console.log('[Podkey] Auto-sign disabled, skipping NIP-98 auth');
+    // A token is the person's signature, so it is only made for a page they
+    // trust, exactly as SIGN_EVENT is. Any other page gets none now and the
+    // person is asked, without the answer waiting; a yes covers later requests.
+    if (!Object.hasOwn(trusted, caller)) {
+      askToAuthenticate(caller);
       return null;
     }
 
     // Prefer a body hash computed in the page context (the only place where
     // FormData / URLSearchParams / streamed bodies survive intact). Fall back
     // to hashing here for body types that cross the message channel losslessly.
-    let resolvedBodyHash = typeof bodyHash === 'string' ? bodyHash : '';
+    let resolvedBodyHash = typeof bodyHash === 'string' && /^[0-9a-f]{64}$/.test(bodyHash) ? bodyHash : '';
     if (!resolvedBodyHash && body) {
       if (typeof body === 'string') {
         resolvedBodyHash = bytesToHex(sha256(new TextEncoder().encode(body)));
@@ -741,7 +767,7 @@ async function createNip98AuthHeader (url, method, body = null, bodyHash = null)
       created_at: Math.floor(Date.now() / 1000),
       tags: [
         ['u', url],
-        ['method', method],
+        ['method', verb],
         ['nonce', bytesToHex(crypto.getRandomValues(new Uint8Array(16)))]
       ]
     };

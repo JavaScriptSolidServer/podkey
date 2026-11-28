@@ -94,23 +94,22 @@ describe('content-script whitelist', () => {
     assert.equal(forwarded.length, 0);
   });
 
-  it('always appends the page origin to forwarded messages', async () => {
+  it('forwards no origin: the background takes it from Chrome, not the message', async () => {
     await request({ type: 'GET_PUBLIC_KEY' });
-    assert.equal(forwarded[0].origin, ORIGIN);
+    assert.equal('origin' in forwarded[0], false);
   });
 });
 
 describe('content-script field stripping (only safe fields forwarded)', () => {
-  it('SIGN_EVENT forwards only { event, type, origin } — drops injected extras', async () => {
+  it('SIGN_EVENT forwards only { event, type } — drops injected extras', async () => {
     await request({
       type: 'SIGN_EVENT',
       event: { kind: 1, created_at: 1, tags: [], content: 'x' },
       privateKey: 'attacker-supplied', // must NOT be forwarded
-      origin: 'https://spoofed.evil' // page-supplied origin must be overridden
+      origin: 'https://spoofed.evil' // must NOT be forwarded
     });
     const msg = forwarded[0];
-    assert.deepEqual(Object.keys(msg).sort(), ['event', 'origin', 'type']);
-    assert.equal(msg.origin, ORIGIN, 'origin must be the real page origin, not a spoofed one');
+    assert.deepEqual(Object.keys(msg).sort(), ['event', 'type']);
     assert.equal('privateKey' in msg, false);
   });
 
@@ -120,7 +119,7 @@ describe('content-script field stripping (only safe fields forwarded)', () => {
       peer: 'should-be-dropped', extra: 'nope'
     });
     const msg = forwarded[0];
-    assert.deepEqual(Object.keys(msg).sort(), ['origin', 'plaintext', 'pubkey', 'type']);
+    assert.deepEqual(Object.keys(msg).sort(), ['plaintext', 'pubkey', 'type']);
     assert.equal(msg.pubkey, 'f'.repeat(64));
     assert.equal(msg.plaintext, 'secret');
     assert.equal('peer' in msg, false);
@@ -130,7 +129,7 @@ describe('content-script field stripping (only safe fields forwarded)', () => {
   it('NIP44_DECRYPT forwards only pubkey + ciphertext', async () => {
     await request({ type: 'NIP44_DECRYPT', pubkey: 'f'.repeat(64), ciphertext: 'BASE64', junk: 1 });
     const msg = forwarded[0];
-    assert.deepEqual(Object.keys(msg).sort(), ['ciphertext', 'origin', 'pubkey', 'type']);
+    assert.deepEqual(Object.keys(msg).sort(), ['ciphertext', 'pubkey', 'type']);
     assert.equal('junk' in msg, false);
   });
 
@@ -141,10 +140,10 @@ describe('content-script field stripping (only safe fields forwarded)', () => {
     assert.equal(typeof msg.plaintext, 'string');
   });
 
-  it('SIDESTR_SIGN_TRANSACTION forwards only chain + tx (as strings) + origin', async () => {
+  it('SIDESTR_SIGN_TRANSACTION forwards only chain + tx (as strings)', async () => {
     await request({ type: 'SIDESTR_SIGN_TRANSACTION', chain: 'sidestr:dreamlab', tx: '0200', digests: ['aa'], pub: 'x' });
     const msg = forwarded[0];
-    assert.deepEqual(Object.keys(msg).sort(), ['chain', 'origin', 'tx', 'type']);
+    assert.deepEqual(Object.keys(msg).sort(), ['chain', 'tx', 'type']);
     assert.equal(msg.chain, 'sidestr:dreamlab');
     assert.equal(msg.tx, '0200');
     await request({ type: 'SIDESTR_SIGN_TRANSACTION', chain: { evil: 1 }, tx: 7 });
