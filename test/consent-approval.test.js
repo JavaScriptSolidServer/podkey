@@ -42,7 +42,7 @@ function makeArea (store) {
 
 const stores = { local: {}, session: {} };
 const windowsCreated = [];
-const captured = { onMessage: null };
+const captured = { onMessage: null, onWindowRemoved: null };
 const EXT_ID = 'podkeyconsenttestid';
 
 global.chrome = {
@@ -53,7 +53,8 @@ global.chrome = {
     lastError: null
   },
   windows: {
-    create: (opts) => { windowsCreated.push(opts); return Promise.resolve({ id: windowsCreated.length }); }
+    create: (opts) => { windowsCreated.push(opts); return Promise.resolve({ id: windowsCreated.length }); },
+    onRemoved: { addListener: (fn) => { captured.onWindowRemoved = fn; } }
   },
   storage: {
     local: makeArea(stores.local),
@@ -96,8 +97,10 @@ function lastRequestId () {
 }
 
 /** Resolve a pending prompt by sending the popup's APPROVE_SIGNING message. */
-function respond (requestId, approved) {
-  onMessage({ type: 'APPROVE_SIGNING', requestId, approved }, EXT_UI_SENDER, () => {});
+function respond (requestId, approved, trust) {
+  const msg = { type: 'APPROVE_SIGNING', requestId, approved };
+  if (trust !== undefined) msg.trust = trust;
+  onMessage(msg, EXT_UI_SENDER, () => {});
 }
 
 const SOLID_EVENT = { kind: 27235, created_at: 1700000000, tags: [['u', 'https://pod.test/']], content: '' };
@@ -250,6 +253,33 @@ describe('trusted-origin auto-path (general signer)', () => {
     const second = await send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: 'https://new.test' });
     assert.equal(windowsCreated.length, 1, 'origin became trusted; no second popup');
     assert.equal(second.kind, 1);
+  });
+
+  it('approving once (trust: false) signs without trusting future requests', async () => {
+    const first = send({ type: 'SIGN_EVENT', event: SOLID_EVENT, origin: 'https://once.test' });
+    await flush();
+    assert.equal(windowsCreated.length, 1);
+    const params = new URL('https://x/' + windowsCreated[0].url).searchParams;
+    const preview = JSON.parse(params.get('preview'));
+    assert.deepEqual(preview.tags, [['u', 'https://pod.test/']]);
+    respond(lastRequestId(), true, false);
+    const signed = await first;
+    assert.equal(signed.kind, 27235);
+
+    // Next request must prompt again because trust was false.
+    const second = send({ type: 'SIGN_EVENT', event: NOTE_EVENT, origin: 'https://once.test' });
+    await flush();
+    assert.equal(windowsCreated.length, 2, 'approve once must not persist origin trust');
+    respond(lastRequestId(), false, false);
+    assert.deepEqual(await second, { error: 'User denied signing' });
+  });
+
+  it('closing the approval window via chrome.windows.onRemoved immediately denies', async () => {
+    const pending = send({ type: 'GET_PUBLIC_KEY', origin: 'https://closed.test' });
+    await flush();
+    assert.equal(windowsCreated.length, 1);
+    captured.onWindowRemoved(1);
+    assert.deepEqual(await pending, { error: 'User denied permission' });
   });
 });
 

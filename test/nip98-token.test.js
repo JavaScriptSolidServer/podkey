@@ -56,7 +56,7 @@ const EXT_UI_SENDER = { id: 'podkey-test', url: 'chrome-extension://podkey-test/
 const send = (message, sender = pageSender(APP)) => new Promise((resolve) => { onMessage(message, sender, resolve); });
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const promptFor = (i) => new URL('https://x/' + windowsCreated[i].url).searchParams;
-const answer = (i, approved) => onMessage({ type: 'APPROVE_SIGNING', requestId: promptFor(i).get('id'), approved }, EXT_UI_SENDER, () => {});
+const answer = (i, approved, trust = true) => onMessage({ type: 'APPROVE_SIGNING', requestId: promptFor(i).get('id'), approved, trust }, EXT_UI_SENDER, () => {});
 
 /** Decode a `Nostr <base64>` header back into the signed event object. */
 function decodeHeader (header) {
@@ -251,6 +251,16 @@ describe('a token is made only for a page the person trusts', () => {
     answer(1, true);
     await tick();
     assert.equal(decodeHeader(await ask(approved)).kind, 27235);
+  });
+
+  it('approve once signs the site in without trusting it', async () => {
+    const once = pageSender('https://once-app.test');
+    assert.equal(await ask(once), null);
+    await tick();
+    answer(0, true, false);
+    await tick();
+    assert.equal(decodeHeader(await ask(once)).kind, 27235);
+    assert.equal(await isTrustedOrigin('https://once-app.test'), false);
   });
 
   it('does not ask on behalf of a server Podkey does not sign in to', async () => {
