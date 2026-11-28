@@ -22,17 +22,15 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
  */
 export function nsecToHex (nsec) {
   let decoded;
+  let bytes;
   try {
-    // scure rejects mixed case, bad checksums and bad padding.
+    // scure rejects mixed case, bad checksums and non-zero padding bits.
     decoded = bech32.decode(nsec);
+    bytes = bech32.fromWords(decoded.words);
   } catch {
     throw new Error('Invalid key');
   }
-  if (decoded.prefix !== 'nsec') {
-    throw new Error('Invalid key');
-  }
-  const bytes = bech32.fromWords(decoded.words);
-  if (bytes.length !== 32) {
+  if (decoded.prefix !== 'nsec' || bytes.length !== 32) {
     throw new Error('Invalid key');
   }
   return bytesToHex(bytes);

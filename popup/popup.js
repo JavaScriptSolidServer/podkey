@@ -424,7 +424,6 @@ async function refreshCurrentSiteBar () {
     document.getElementById('currentSiteTrustBtn').hidden = !site.showTrust;
     document.getElementById('currentSiteRevokeBtn').hidden = !site.showRevoke;
     document.getElementById('currentSiteOffToggle').checked = site.disabled;
-    setFieldError('currentSiteError', null);
     bar.hidden = false;
   } catch {
     bar.hidden = true;
@@ -744,7 +743,11 @@ function setupEventListeners () {
   });
   document.getElementById('clearAllConfirmBtn').addEventListener('click', async () => {
     const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
-    for (const origin of Object.keys(trusted)) await removeTrustedSite(origin);
+    try {
+      for (const origin of Object.keys(trusted)) await removeTrustedSite(origin);
+    } catch (error) {
+      showFlowStatus(error.message || 'Could not remove every site.', { error: true, dismissible: true });
+    }
     document.getElementById('clearAllConfirm').hidden = true;
     await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
   });
@@ -1194,7 +1197,11 @@ async function loadTrustedSites () {
     btn.textContent = 'Remove';
 
     btn.addEventListener('click', async () => {
-      await removeTrustedSite(origin);
+      try {
+        await removeTrustedSite(origin);
+      } catch (error) {
+        showFlowStatus(error.message || 'Could not remove this site.', { error: true, dismissible: true });
+      }
       await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
     });
 
