@@ -3,7 +3,8 @@ import assert from 'node:assert';
 import {
   hasAuthorizationHeader,
   fetchCallHasAuthorization,
-  setAuthorizationOnOptions,
+  withAuthorization,
+  resolveTargetUrl,
   normalizeFetchCall
 } from '../src/auth-header-utils.js';
 
@@ -58,6 +59,12 @@ describe('hasAuthorizationHeader (#5)', () => {
 });
 
 describe('fetchCallHasAuthorization (#5)', () => {
+  it('treats init.headers === undefined as absent, so a Request\'s own Authorization counts', () => {
+    const req = new Request('https://x.test/', { headers: { Authorization: 'DPoP x' } });
+    assert.strictEqual(fetchCallHasAuthorization(req, { headers: undefined }), true);
+    assert.strictEqual(fetchCallHasAuthorization(new Request('https://x.test/'), { headers: undefined }), false);
+  });
+
   it('returns false for fetch(url) with no init', () => {
     assert.strictEqual(fetchCallHasAuthorization('https://x.test/', undefined), false);
   });
@@ -103,44 +110,72 @@ describe('fetchCallHasAuthorization (#5)', () => {
   });
 });
 
-describe('setAuthorizationOnOptions (#5)', () => {
-  it('sets on a plain object', () => {
-    const options = { headers: { 'Content-Type': 'application/json' } };
-    setAuthorizationOnOptions(options, 'Nostr xyz');
-    assert.strictEqual(options.headers['Authorization'], 'Nostr xyz');
+describe('withAuthorization (#5, #35)', () => {
+  it('returns a copy with a Headers carrying the token', () => {
+    const out = withAuthorization('https://x.test/', { method: 'PUT', headers: { 'Content-Type': 'application/json' } }, 'Nostr xyz');
+    assert.ok(out.headers instanceof Headers);
+    assert.strictEqual(out.headers.get('authorization'), 'Nostr xyz');
+    assert.strictEqual(out.headers.get('content-type'), 'application/json');
+    assert.strictEqual(out.method, 'PUT');
   });
 
-  it('creates headers object when missing', () => {
-    const options = {};
-    setAuthorizationOnOptions(options, 'Nostr xyz');
-    assert.strictEqual(options.headers['Authorization'], 'Nostr xyz');
+  it('works with no init at all', () => {
+    assert.strictEqual(withAuthorization('https://x.test/', undefined, 'Nostr xyz').headers.get('authorization'), 'Nostr xyz');
   });
 
-  it('sets on a Headers instance via .set', () => {
-    const options = { headers: new Headers({ 'Content-Type': 'application/json' }) };
-    setAuthorizationOnOptions(options, 'Nostr xyz');
-    assert.strictEqual(options.headers.get('authorization'), 'Nostr xyz');
+  it('never writes into the caller\'s init or headers (plain, Headers, tuples)', () => {
+    const plain = { authorization: 'DPoP original', Accept: 'a' };
+    const init = { headers: plain };
+    withAuthorization('https://x.test/', init, 'Nostr xyz');
+    assert.deepStrictEqual(plain, { authorization: 'DPoP original', Accept: 'a' });
+    assert.strictEqual(init.headers, plain);
+
+    const h = new Headers({ Accept: 'a' });
+    withAuthorization('https://x.test/', { headers: h }, 'Nostr xyz');
+    assert.strictEqual(h.has('authorization'), false);
+
+    const tuples = [['Accept', 'a']];
+    withAuthorization('https://x.test/', { headers: tuples }, 'Nostr xyz');
+    assert.deepStrictEqual(tuples, [['Accept', 'a']]);
   });
 
   it('replaces an existing Authorization across casings (no comma-merge)', () => {
-    // 401-retry path intentionally overwrites; the old lowercase key must be
-    // removed so fetch doesn't end up merging "DPoP …, Nostr …".
-    const options = { headers: { authorization: 'DPoP original', 'Content-Type': 'application/json' } };
-    setAuthorizationOnOptions(options, 'Nostr replacement');
-    const authKeys = Object.keys(options.headers).filter((k) => k.toLowerCase() === 'authorization');
-    assert.strictEqual(authKeys.length, 1, `expected exactly one auth key, got: ${authKeys.join(',')}`);
-    assert.strictEqual(options.headers[authKeys[0]], 'Nostr replacement');
+    const out = withAuthorization('https://x.test/', { headers: { authorization: 'DPoP original' } }, 'Nostr replacement');
+    assert.strictEqual(out.headers.get('authorization'), 'Nostr replacement');
   });
 
-  it('normalizes array-of-tuples to Headers and sets there', () => {
-    // A raw array would silently swallow `options.headers['Authorization'] = x`;
-    // normalization is what actually makes the injection take effect.
-    const options = { headers: [['Content-Type', 'application/json']] };
-    setAuthorizationOnOptions(options, 'Nostr xyz');
-    assert.ok(options.headers instanceof Headers, 'headers should be normalized to Headers');
-    assert.strictEqual(options.headers.get('authorization'), 'Nostr xyz');
-    // Original header preserved through the normalization.
-    assert.strictEqual(options.headers.get('content-type'), 'application/json');
+  it('seeds from a Request input\'s own headers when init has none', () => {
+    const req = new Request('https://x.test/', { headers: { Accept: 'text/turtle', 'If-Match': '"v1"' } });
+    for (const init of [undefined, {}, { headers: undefined }]) {
+      const out = withAuthorization(req, init, 'Nostr xyz');
+      assert.strictEqual(out.headers.get('accept'), 'text/turtle');
+      assert.strictEqual(out.headers.get('if-match'), '"v1"');
+      assert.strictEqual(out.headers.get('authorization'), 'Nostr xyz');
+    }
+  });
+
+  it('init.headers replaces a Request\'s headers outright, as fetch does', () => {
+    const req = new Request('https://x.test/', { headers: { Accept: 'text/turtle' } });
+    const out = withAuthorization(req, { headers: { 'X-A': '1' } }, 'Nostr xyz');
+    assert.strictEqual(out.headers.has('accept'), false);
+    assert.strictEqual(out.headers.get('x-a'), '1');
+  });
+});
+
+describe('resolveTargetUrl (#35)', () => {
+  it('resolves relative URLs against the base and strips the fragment', () => {
+    assert.strictEqual(resolveTargetUrl('/profile/card#me', 'https://pod.test/dir/page'), 'https://pod.test/profile/card');
+    assert.strictEqual(resolveTargetUrl('x?q=1#f', 'https://pod.test/dir/page'), 'https://pod.test/dir/x?q=1');
+  });
+
+  it('accepts URL objects and absolute URLs', () => {
+    assert.strictEqual(resolveTargetUrl(new URL('https://a.test/b#c'), 'https://z.test/'), 'https://a.test/b');
+  });
+
+  it('returns null for non-http(s) and unparsable targets', () => {
+    assert.strictEqual(resolveTargetUrl('data:text/plain,x', 'https://z.test/'), null);
+    assert.strictEqual(resolveTargetUrl('blob:https://z.test/1', 'https://z.test/'), null);
+    assert.strictEqual(resolveTargetUrl('http://', 'https://z.test/'), null);
   });
 });
 

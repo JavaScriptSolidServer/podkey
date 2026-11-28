@@ -3,6 +3,7 @@
   "name": "Podkey",
   "version": "0.0.12",
   "description": "Nostr (NIP-07) signer and Solid (NIP-98) login. One did:nostr key, encrypted on your device.",
+  "minimum_chrome_version": "111",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"
   },
@@ -12,7 +13,10 @@
     "128": "icons/icon128.png"
   },
   "permissions": [
-    "storage"
+    "storage",
+    "scripting",
+    "idle",
+    "alarms"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -21,18 +25,6 @@
     "service_worker": "src/background.bundle.js",
     "type": "module"
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "src/injected.js"
-      ],
-      "run_at": "document_start",
-      "all_frames": false
-    }
-  ],
   "action": {
     "default_popup": "popup/popup.html",
     "default_icon": {
@@ -40,16 +32,5 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "src/nostr-provider.js",
-        "src/nip98-interceptor.js"
-      ],
-      "matches": [
-        "<all_urls>"
-      ]
-    }
-  ]
+  }
 }

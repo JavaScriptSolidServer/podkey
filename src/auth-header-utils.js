@@ -41,10 +41,12 @@ export function hasAuthorizationHeader (headers) {
  * Per the fetch spec, when `input` is a `Request` and `init.headers` is
  * supplied, `init.headers` overrides the Request's headers entirely.
  * Therefore `init.headers` is authoritative when present, and
- * `input.headers` is only consulted when `init.headers` is absent.
+ * `input.headers` is only consulted when `init.headers` is absent. An explicit
+ * `headers: undefined` is absent too: the fetch spec reads it as not supplied,
+ * so a Request's own Authorization still counts (#5).
  */
 export function fetchCallHasAuthorization (input, init) {
-  if (init && Object.prototype.hasOwnProperty.call(init, 'headers')) {
+  if (init && init.headers !== undefined) {
     return hasAuthorizationHeader(init.headers);
   }
   if (typeof Request !== 'undefined' && input instanceof Request) {
@@ -79,34 +81,42 @@ export function normalizeFetchCall (input, init) {
 }
 
 /**
- * Set an Authorization header on `options.headers`, normalizing any of the
- * three supported shapes so the assignment actually takes effect:
- *   - `Headers` instance → `.set('Authorization', value)`
- *   - plain object       → `headers.Authorization = value`
- *   - array of tuples    → normalized to `Headers` (so the array shape
- *                          doesn't silently swallow the injection)
- * Mutates `options` in place and returns the updated headers for clarity.
+ * A copy of `init` that carries `Authorization: value`, built without writing
+ * to the caller's `init` or to its headers (#5, #35): the page may reuse the
+ * same headers object for its next request. The headers are copied into a new
+ * `Headers`, seeded from `init.headers` when supplied and otherwise from a
+ * `Request` input, because `init.headers` replaces a Request's own headers
+ * outright and would otherwise drop its `Accept`, `Content-Type` and
+ * `If-Match`. `Headers#set` replaces any existing Authorization whatever its
+ * case, so the 401 retry never sends "DPoP ..., Nostr ...".
+ * Throws (TypeError) when the caller's headers are not a valid header init.
  */
-export function setAuthorizationOnOptions (options, value) {
-  options.headers = options.headers || {};
-  if (typeof Headers !== 'undefined' && options.headers instanceof Headers) {
-    options.headers.set('Authorization', value);
-  } else if (Array.isArray(options.headers)) {
-    // Assigning an 'Authorization' property to an array would not add a
-    // header, so normalize to `Headers` first.
-    const normalized = new Headers(options.headers);
-    normalized.set('Authorization', value);
-    options.headers = normalized;
-  } else {
-    // Delete any existing case-insensitive match before setting the new
-    // value; otherwise fetch may see both keys and merge them into a
-    // "DPoP …, Nostr …" comma-joined header.
-    for (const key of Object.keys(options.headers)) {
-      if (key.toLowerCase() === 'authorization') delete options.headers[key];
-    }
-    options.headers['Authorization'] = value;
+export function withAuthorization (input, init, value) {
+  const out = { ...init };
+  const seed = init && init.headers !== undefined
+    ? init.headers
+    : (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined);
+  const headers = new Headers(seed);
+  headers.set('Authorization', value);
+  out.headers = headers;
+  return out;
+}
+
+/**
+ * Absolute form of a request target for NIP-98's `u` tag: resolved against
+ * `base` (the page's document.baseURI), fragment stripped (a fragment never
+ * reaches the server), `.href` returned. null for anything that is not an
+ * http(s) URL, which Podkey never signs for.
+ */
+export function resolveTargetUrl (raw, base) {
+  try {
+    const url = new URL(String(raw), base);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
   }
-  return options.headers;
 }
 
 /**
@@ -128,34 +138,4 @@ export function shouldRetryUnsigned ({ method, signed, error, signal }) {
   if (!/^(GET|HEAD)$/i.test(method || 'GET')) return false;
   if (signal && signal.aborted) return false;
   return !!error && error.name === 'TypeError';
-}
-
-/**
- * A copy of fetch `init` without the Authorization header Podkey added, for
- * the unsigned retry (#33). `hadHeaders` says whether the caller's init had a
- * `headers` key before Podkey signed: if it didn't, the key is dropped again,
- * so a Request input keeps its own headers (init.headers would override them).
- * Never mutates `init`.
- */
-export function withoutAuthorization (init, hadHeaders) {
-  const out = { ...init };
-  if (!hadHeaders) {
-    delete out.headers;
-    return out;
-  }
-  const headers = init.headers;
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    const copy = new Headers(headers);
-    copy.delete('authorization');
-    out.headers = copy;
-  } else if (Array.isArray(headers)) {
-    out.headers = headers.filter((entry) =>
-      !(Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].toLowerCase() === 'authorization'));
-  } else if (headers && typeof headers === 'object') {
-    out.headers = {};
-    for (const key of Object.keys(headers)) {
-      if (key.toLowerCase() !== 'authorization') out.headers[key] = headers[key];
-    }
-  }
-  return out;
 }

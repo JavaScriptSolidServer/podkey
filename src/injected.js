@@ -1,23 +1,13 @@
 /**
- * Podkey - Content Script
- * Bridges between injected window.nostr and background script.
+ * Podkey - Content Script (the bridge)
+ * Runs in the isolated world, registered by src/content-scripts.js.
  *
- * Fetch/XHR interception for NIP-98 auth headers is handled exclusively
- * by src/nip98-interceptor.js (injected into the page context below).
- * This content script only relays messages between the page and the
- * extension background via CustomEvents.
+ * window.nostr (src/nostr-provider.js) and the fetch/XHR interceptor
+ * (src/nip98-interceptor.js) run in the page's own world and share no
+ * chrome.* access with this script. It only relays messages between them and
+ * the extension background via CustomEvents, and never touches chrome.storage:
+ * the worker pushes the two flags the page needs ('PAGE_STATE').
  */
-
-// Inject NIP-98 interceptor FIRST (must run before any page code)
-const interceptorScript = document.createElement('script');
-interceptorScript.src = chrome.runtime.getURL('src/nip98-interceptor.js');
-interceptorScript.onload = function () {
-  this.remove();
-};
-interceptorScript.onerror = function () {
-  console.error('[Podkey] Failed to load nip98-interceptor.js');
-};
-(document.head || document.documentElement).appendChild(interceptorScript);
 
 // When the extension is reloaded, updated, or disabled while this page stays
 // open, the content script is orphaned: every chrome.runtime.* call throws
@@ -51,11 +41,13 @@ function disablePodkeyOnDeadContext () {
 }
 
 // Listen for NIP-98 auth requests from page context. The request body never
-// crosses this boundary -- the page context computes its SHA-256 (the only
-// place FormData / URLSearchParams / streamed bodies survive intact) and sends
-// only the hex digest for the NIP-98 `payload` tag.
+// crosses this boundary -- the page computes its SHA-256 (the only place
+// FormData / URLSearchParams / streamed bodies survive intact) and sends the
+// hex digest only after the worker has answered {needHash:true}. Everything
+// the page sends is checked here before it is forwarded.
 window.addEventListener('podkey-nip98-request', async (event) => {
-  const { id } = event.detail;
+  const detail = event.detail || {};
+  const { id } = detail;
 
   // Fast path: context already known dead, or chrome.runtime torn down
   // (runtime.id becomes undefined in an orphaned content script).
@@ -65,20 +57,30 @@ window.addEventListener('podkey-nip98-request', async (event) => {
     return;
   }
 
-  const { url, method, bodyHash } = event.detail;
+  const { url, method } = detail;
+  if (typeof url !== 'string' || typeof method !== 'string') {
+    respondNip98(id, null);
+    return;
+  }
+  const message = { type: 'CREATE_NIP98_AUTH_HEADER', url, method, hasBody: detail.hasBody === true };
+  if (typeof detail.bodyHash === 'string' && /^[0-9a-f]{64}$/.test(detail.bodyHash)) {
+    message.bodyHash = detail.bodyHash;
+  }
   try {
-    const response = await chrome.runtime.sendMessage({
-      type: 'CREATE_NIP98_AUTH_HEADER',
-      url,
-      method,
-      bodyHash
-    });
+    const response = await chrome.runtime.sendMessage(message);
 
     if (chrome.runtime.lastError) {
       throw new Error(chrome.runtime.lastError.message);
     }
 
-    respondNip98(id, response);
+    // Only the three documented answers reach the page.
+    if (response && typeof response.token === 'string') {
+      respondNip98(id, { token: response.token });
+    } else if (response && response.needHash === true) {
+      respondNip98(id, { needHash: true });
+    } else {
+      respondNip98(id, null);
+    }
   } catch (error) {
     // The orphaned-context error is expected after an extension reload: latch
     // and go quiet instead of logging per request. Anything else is a genuine
@@ -92,34 +94,45 @@ window.addEventListener('podkey-nip98-request', async (event) => {
   }
 });
 
-// Inject the nostr provider script into the page
-const script = document.createElement('script');
-script.src = chrome.runtime.getURL('src/nostr-provider.js');
-script.onload = function () {
-  this.remove();
-};
-script.onerror = function () {
-  console.error('[Podkey] Failed to load nostr-provider.js');
-};
-(document.head || document.documentElement).appendChild(script);
+// The page saw a request while signing is off for it. Tell the worker which
+// origin, so Podkey can offer to trust it. Fire and forget: nothing waits.
+window.addEventListener('podkey-nip98-notice', (event) => {
+  const targetOrigin = event.detail?.targetOrigin;
+  if (!podkeyContextValid || !chrome.runtime?.id || typeof targetOrigin !== 'string') return;
+  try {
+    if (new URL(targetOrigin).origin !== targetOrigin) return;
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'NIP98_NOTICE', targetOrigin })).catch((error) => {
+      if (isDeadContextError(error?.message)) disablePodkeyOnDeadContext();
+    });
+  } catch { /* not an origin, or the context just died */ }
+});
 
-// Mirror the sidechain-spends setting onto <html data-podkey-sidestr="on|off">,
-// which window.nostr.sidestr.enabled reads, and keep it current. Guarded: an
-// orphaned context or a test stub may have no storage API.
-function mirrorSidestrSetting (settingsValue) {
-  const on = settingsValue && typeof settingsValue === 'object' && settingsValue.enabled === true;
-  document.documentElement?.setAttribute?.('data-podkey-sidestr', on ? 'on' : 'off');
+// What the page may know: whether NIP-98 signing is on for it (the worker
+// answers false for any origin that is not trusted, whatever else is true)
+// and whether sidechain spends are on. The latter becomes
+// <html data-podkey-sidestr="on|off">, which window.nostr.sidestr.enabled
+// reads; both go to the interceptor as 'podkey-state'.
+function applyPageState (state) {
+  if (!state || typeof state.nip98 !== 'boolean' || typeof state.sidestr !== 'boolean') return;
+  document.documentElement?.setAttribute?.('data-podkey-sidestr', state.sidestr ? 'on' : 'off');
+  window.dispatchEvent(new CustomEvent('podkey-state', {
+    detail: { nip98: state.nip98, sidestr: state.sidestr }
+  }));
 }
+
+// The worker pushes a fresh answer whenever it changes.
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (sender?.id !== chrome.runtime.id || message?.type !== 'PAGE_STATE') return;
+  applyPageState(message);
+});
+
+// And this asks for the first one.
 try {
-  chrome.storage?.local?.get?.(['podkey_sidestr', 'podkey_sidestr_signers']).then((got) => {
-    // 0.0.9 pins count as turned on (src/sidestr/settings.js normalize)
-    const legacy = got?.podkey_sidestr_signers && Object.keys(got.podkey_sidestr_signers).length > 0;
-    mirrorSidestrSetting(got?.podkey_sidestr ?? (legacy ? { enabled: true } : null));
-  }).catch(() => {});
-  chrome.storage?.onChanged?.addListener?.((changes, area) => {
-    if (area === 'local' && changes.podkey_sidestr) mirrorSidestrSetting(changes.podkey_sidestr.newValue);
-  });
-} catch { /* no storage here: the attribute stays unset, which reads as off */ }
+  Promise.resolve(chrome.runtime.sendMessage({ type: 'PAGE_HELLO' }))
+    .then(applyPageState)
+        // A failed hello is not by itself a dead context: only latch on the real thing.
+    .catch((error) => { if (/Extension context invalidated/i.test(error?.message)) disablePodkeyOnDeadContext(); });
+} catch { /* the context is already gone: the interceptor stays on its defaults */ }
 
 // Allowed message types that can be forwarded to the background script
 const ALLOWED_TYPES = new Set([

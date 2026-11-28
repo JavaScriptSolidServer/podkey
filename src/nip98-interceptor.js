@@ -1,7 +1,18 @@
 /**
  * NIP-98 HTTP Auth Interceptor
- * Injected into page context to intercept fetch/XHR requests
+ * Runs in the page's own (MAIN) world at document_start, registered by
+ * src/content-scripts.js and bundled with scripts/bundle.js so the helpers in
+ * src/auth-header-utils.js are the only copy. It has no chrome.* access: it
+ * talks to the bridge (src/injected.js) with window CustomEvents.
  */
+
+import {
+  fetchCallHasAuthorization,
+  normalizeFetchCall,
+  resolveTargetUrl,
+  shouldRetryUnsigned,
+  withAuthorization
+} from './auth-header-utils.js';
 
 (function () {
   'use strict';
@@ -20,204 +31,192 @@
   const originalFetch = window.fetch;
   const originalXHROpen = XMLHttpRequest.prototype.open;
   const originalXHRSend = XMLHttpRequest.prototype.send;
+  const originalXHRAbort = XMLHttpRequest.prototype.abort;
   const originalXHRSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
 
-  // Duplicate of src/auth-header-utils.js — keep in sync. The canonical
-  // module is imported by unit tests; this copy runs in page context where
-  // classic scripts can't use ESM imports. Build-time bundling to drop the
-  // duplication is tracked in #7.
-  function hasAuthorizationHeader (headers) {
-    if (!headers) return false;
-    if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-      return headers.has('authorization');
-    }
-    if (Array.isArray(headers)) {
-      return headers.some((entry) =>
-        Array.isArray(entry) && typeof entry[0] === 'string' &&
-        entry[0].toLowerCase() === 'authorization'
-      );
-    }
-    if (typeof headers === 'object') {
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'authorization') return true;
-      }
-    }
-    return false;
+  // Before the bridge has said anything, act as if signing is on but wait only
+  // a second; once it has, the worker is awake and 2 s is plenty.
+  const FIRST_TIMEOUT_MS = 1000;
+  const TIMEOUT_MS = 2000;
+
+  // What the bridge last told us ('podkey-state'). null until it speaks.
+  let state = null;
+  const onState = (event) => {
+    const detail = event && event.detail;
+    if (detail && typeof detail.nip98 === 'boolean') state = { nip98: detail.nip98 };
+  };
+  window.addEventListener('podkey-state', onState);
+
+  // Target origins where a signed GET/HEAD failed before any response (#33),
+  // so later requests go unsigned. Per page, in memory, shared by fetch and
+  // XHR; never persisted and never sent to the extension.
+  const unsignedOrigins = new Set();
+  // Origins already reported to the bridge while signing is off (once each).
+  const noticed = new Set();
+
+  const isRequest = (value) => typeof Request !== 'undefined' && value instanceof Request;
+  const isStream = (value) => typeof ReadableStream !== 'undefined' && value instanceof ReadableStream;
+
+  // Bodies we can hash. FormData is intentionally unsupported: NIP-98 defines
+  // no canonical hash for multipart bodies, so it carries no payload tag.
+  function isHashableBody (body) {
+    if (body === undefined || body === null || body === '') return false;
+    return typeof body === 'string' || body instanceof URLSearchParams ||
+      body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
   }
 
-  // Per fetch spec, init.headers overrides Request.headers entirely — so
-  // init.headers is authoritative when present. Only consult input.headers
-  // when init omits the headers key.
-  function fetchCallHasAuthorization (input, init) {
-    if (init && Object.prototype.hasOwnProperty.call(init, 'headers')) {
-      return hasAuthorizationHeader(init.headers);
-    }
-    if (typeof Request !== 'undefined' && input instanceof Request) {
-      return hasAuthorizationHeader(input.headers);
-    }
-    return false;
-  }
-
-  function setAuthorizationOnOptions (options, value) {
-    options.headers = options.headers || {};
-    if (typeof Headers !== 'undefined' && options.headers instanceof Headers) {
-      options.headers.set('Authorization', value);
-    } else if (Array.isArray(options.headers)) {
-      const normalized = new Headers(options.headers);
-      normalized.set('Authorization', value);
-      options.headers = normalized;
-    } else {
-      for (const key of Object.keys(options.headers)) {
-        if (key.toLowerCase() === 'authorization') delete options.headers[key];
-      }
-      options.headers['Authorization'] = value;
-    }
-    return options.headers;
-  }
-
-  function shouldRetryUnsigned ({ method, signed, error, signal }) {
-    if (!signed) return false;
-    if (!/^(GET|HEAD)$/i.test(method || 'GET')) return false;
-    if (signal && signal.aborted) return false;
-    return !!error && error.name === 'TypeError';
-  }
-
-  function withoutAuthorization (init, hadHeaders) {
-    const out = { ...init };
-    if (!hadHeaders) {
-      delete out.headers;
-      return out;
-    }
-    const headers = init.headers;
-    if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-      const copy = new Headers(headers);
-      copy.delete('authorization');
-      out.headers = copy;
-    } else if (Array.isArray(headers)) {
-      out.headers = headers.filter((entry) =>
-        !(Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].toLowerCase() === 'authorization'));
-    } else if (headers && typeof headers === 'object') {
-      out.headers = {};
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() !== 'authorization') out.headers[key] = headers[key];
-      }
-    }
-    return out;
-  }
-
-  function normalizeFetchCall (input, init) {
-    if (typeof Request !== 'undefined' && input instanceof Request) {
-      return {
-        url: input.url,
-        method: init?.method || input.method || 'GET',
-        body: init?.body
-      };
-    }
-    return {
-      url: typeof input === 'string' ? input : String(input),
-      method: init?.method || 'GET',
-      body: init?.body
-    };
-  }
-
-  // Compute the NIP-98 `payload` body hash here in the page context, where the
+  // Compute the NIP-98 `payload` body hash here in the page realm, where the
   // body object is still intact (FormData / URLSearchParams / Blob cannot be
-  // structured-cloned to the background service worker faithfully). Returns the
-  // hex SHA-256, or '' when there is no hashable body. FormData is intentionally
-  // unsupported: NIP-98 does not define a canonical hash for multipart bodies.
-  async function bodyToHashHex (body) {
-    if (body === undefined || body === null || body === '') return '';
+  // structured-cloned to the background service worker faithfully). `source`
+  // is a body value or a Request, which is read from a clone so the one being
+  // sent stays unused.
+  async function bodyToHashHex (source) {
     let bytes;
-    if (typeof body === 'string') {
-      bytes = new TextEncoder().encode(body);
-    } else if (body instanceof URLSearchParams) {
-      bytes = new TextEncoder().encode(body.toString());
-    } else if (body instanceof Blob) {
-      bytes = new Uint8Array(await body.arrayBuffer());
-    } else if (body instanceof ArrayBuffer) {
-      bytes = new Uint8Array(body);
-    } else if (ArrayBuffer.isView(body)) {
-      bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    if (isRequest(source)) {
+      bytes = new Uint8Array(await source.clone().arrayBuffer());
+    } else if (typeof source === 'string') {
+      bytes = new TextEncoder().encode(source);
+    } else if (source instanceof URLSearchParams) {
+      bytes = new TextEncoder().encode(source.toString());
+    } else if (source instanceof Blob) {
+      bytes = new Uint8Array(await source.arrayBuffer());
+    } else if (source instanceof ArrayBuffer) {
+      bytes = new Uint8Array(source);
     } else {
-      return '';
+      bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     }
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
 
-  // Helper to get auth header from extension
-  async function getNip98AuthHeader (url, method, body) {
-    try {
-      const urlString = typeof url === 'string' ? url : url.toString();
-      const bodyHash = await bodyToHashHex(body);
+  // What the call sends as a body: whether NIP-98 can hash it, what to hash,
+  // and whether it can be sent a second time (a ReadableStream cannot).
+  function describeBody (input, init) {
+    if (init && init.body !== undefined) {
+      return { hasBody: isHashableBody(init.body), source: init.body, replayable: !isStream(init.body), fromRequest: false };
+    }
+    if (isRequest(input) && input.body !== null) {
+      const multipart = /^multipart\/form-data/i.test(input.headers.get('content-type') || '');
+      return { hasBody: !multipart, source: input, replayable: true, fromRequest: true };
+    }
+    return { hasBody: false, source: null, replayable: true, fromRequest: false };
+  }
 
-      // Send message to extension via custom event (content script will forward it)
-      return new Promise((resolve) => {
-        const eventId = Math.random().toString(36).substring(7);
+  // Signing is off for this page: no round trip and no hashing. Tell the
+  // bridge once per origin so Podkey can offer to trust it; never awaited.
+  function noticeOnce (origin) {
+    if (noticed.has(origin)) return;
+    noticed.add(origin);
+    window.dispatchEvent(new CustomEvent('podkey-nip98-notice', { detail: { targetOrigin: origin } }));
+  }
 
-        const handler = (event) => {
-          if (event.detail.id === eventId) {
-            window.removeEventListener('podkey-nip98-response', handler);
-            resolve(event.detail.result || null);
-          }
-        };
-
-        window.addEventListener('podkey-nip98-response', handler);
-
-        // Request auth header (body hash only -- the raw body stays in the page)
-        window.dispatchEvent(new CustomEvent('podkey-nip98-request', {
-          detail: {
-            id: eventId,
-            url: urlString,
-            method: method || 'GET',
-            bodyHash
-          }
-        }));
-
-        // Timeout after 2 seconds
-        setTimeout(() => {
+  // One page → bridge → worker exchange. Resolves with the worker's answer
+  // (null | {token} | {needHash:true}) or null on timeout.
+  function roundTrip (detail, timeoutMs) {
+    return new Promise((resolve) => {
+      const id = typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2);
+      let timer = null;
+      const handler = (event) => {
+        if (event.detail && event.detail.id === id) {
           window.removeEventListener('podkey-nip98-response', handler);
-          resolve(null);
-        }, 2000);
-      });
-    } catch (error) {
-      console.error('[Podkey] Error getting NIP-98 auth header:', error);
+          clearTimeout(timer);
+          resolve(event.detail.result || null);
+        }
+      };
+      window.addEventListener('podkey-nip98-response', handler);
+      timer = setTimeout(() => {
+        window.removeEventListener('podkey-nip98-response', handler);
+        resolve(null);
+      }, timeoutMs);
+      window.dispatchEvent(new CustomEvent('podkey-nip98-request', { detail: { id, ...detail } }));
+    });
+  }
+
+  // Ask for an Authorization value. Two phases, so a body is hashed only for a
+  // request the worker has already agreed to sign: first without a hash (with
+  // `hasBody`), then, if the worker answers {needHash:true}, with it.
+  // `body.hash()` hashes lazily. Resolves with the token or null.
+  async function requestToken (url, method, body) {
+    const origin = new URL(url).origin;
+    if (unsignedOrigins.has(origin)) return null;
+    if (state && !state.nip98) {
+      noticeOnce(origin);
       return null;
     }
+    const timeoutMs = state ? TIMEOUT_MS : FIRST_TIMEOUT_MS;
+    let result = await roundTrip({ url, method, hasBody: body.hasBody }, timeoutMs);
+    if (result && result.needHash === true) {
+      if (!body.hasBody) return null;
+      const bodyHash = await body.hash();
+      result = await roundTrip({ url, method, hasBody: true, bodyHash }, timeoutMs);
+    }
+    return result && typeof result.token === 'string' ? result.token : null;
+  }
+
+  // A Request for the redirected endpoint, for the 401 retry of a Request
+  // input: the URL of a Request cannot be changed, so rebuild it from our own
+  // clone (consumed here) with the signed init on top.
+  async function requestForUrl (url, source, signedInit) {
+    const base = {
+      method: source.method,
+      credentials: source.credentials,
+      mode: source.mode === 'navigate' ? undefined : source.mode,
+      cache: source.cache,
+      redirect: source.redirect,
+      referrerPolicy: source.referrerPolicy,
+      integrity: source.integrity,
+      keepalive: source.keepalive,
+      signal: source.signal
+    };
+    if (source.body !== null) base.body = await source.arrayBuffer();
+    return new Request(url, { ...base, ...signedInit });
   }
 
   // Intercept fetch
-  window.fetch = async function (url, options = {}) {
-    // Default-param `= {}` only applies for `undefined`; `fetch(url, null)`
-    // passes null through. Coerce once so the rest of the wrapper can
-    // assume an object.
-    options = options || {};
-    // Normalize once — handles fetch(url, init) and fetch(new Request(...))
-    // so downstream signing sees the real URL/method, not "[object Request]".
-    const { url: urlString, method, body } = normalizeFetchCall(url, options);
-    if (DEBUG) console.log('[Podkey] fetch() intercepted:', urlString, method);
+  window.fetch = async function (input, init) {
+    // Resolve the target once. Anything we cannot resolve to an http(s) URL is
+    // not ours to sign: hand it to the native fetch untouched.
+    let method;
+    let href;
+    try {
+      const call = normalizeFetchCall(input, init);
+      method = call.method;
+      href = resolveTargetUrl(call.url, document.baseURI);
+    } catch {
+      href = null;
+    }
+    if (!href) return originalFetch.call(this, input, init);
+    if (DEBUG) console.log('[Podkey] fetch() intercepted:', href, method);
 
-    // Respect an Authorization header the page already set — on either
-    // options.headers or a Request input (e.g. Solid-OIDC DPoP). Overwriting
-    // would re-identify the request as Podkey's NIP-98 and break the page's
-    // own auth. If that auth fails with 401, the retry path below still
-    // injects NIP-98. See issue #5.
-    const pageSetAuth = fetchCallHasAuthorization(url, options);
-    // For the unsigned retry (#33): did the caller pass headers, and did we sign?
-    const hadHeaders = Object.prototype.hasOwnProperty.call(options, 'headers');
-    let signed = false;
+    const body = describeBody(input, init);
+    // Cloned before anything is sent: a send, or `new Request(input, init)`,
+    // uses up the body, and the 401 retry needs a fresh one (#9).
+    let retryInput = input;
+    if (body.fromRequest) {
+      try { retryInput = input.clone(); } catch { retryInput = null; }
+    }
+    let hashHex = null;
+    const hashOf = (source) => async () => {
+      if (hashHex === null) hashHex = await bodyToHashHex(source);
+      return hashHex;
+    };
 
-    if (!pageSetAuth) {
+    // Respect an Authorization header the page already set — on init.headers
+    // or a Request input (e.g. Solid-OIDC DPoP). Overwriting would re-identify
+    // the request as Podkey's NIP-98 and break the page's own auth. If that
+    // auth fails with 401, the retry below still injects NIP-98. See #5.
+    let signedInit = null;
+    if (!fetchCallHasAuthorization(input, init)) {
       try {
-        const authHeader = await getNip98AuthHeader(urlString, method, body);
-        if (authHeader) {
-          setAuthorizationOnOptions(options, authHeader);
-          signed = true;
+        const token = await requestToken(href, method, { hasBody: body.hasBody, hash: hashOf(body.source) });
+        if (token) {
+          signedInit = withAuthorization(input, init, token);
           if (DEBUG) console.log('[Podkey] Added NIP-98 auth header');
-        } else if (DEBUG) {
-          console.log('[Podkey] No auth header (will retry on 401)');
         }
       } catch (error) {
+        // Includes headers the native fetch would reject: it then raises its own error.
         console.error('[Podkey] Error adding NIP-98 auth:', error);
       }
     } else if (DEBUG) {
@@ -226,31 +225,44 @@
 
     let response;
     try {
-      response = await originalFetch.call(this, url, options);
+      response = await originalFetch.call(this, input, signedInit || init);
     } catch (error) {
       // Our header made the request need a CORS preflight, and hosts that
       // don't answer preflights (e.g. GitHub Pages) fail it outright. A public
       // GET/HEAD the page could read on its own shouldn't break because the
-      // user is logged in: try once more, unsigned. See issue #33.
-      const signal = options.signal || (typeof Request !== 'undefined' && url instanceof Request ? url.signal : undefined);
-      if (!shouldRetryUnsigned({ method, signed, error, signal })) throw error;
+      // user is logged in: try once more, with the caller's own init (we never
+      // write into it), and remember the host. See issue #33.
+      const signal = (init && init.signal) || (isRequest(input) ? input.signal : undefined);
+      if (!shouldRetryUnsigned({ method, signed: !!signedInit, error, signal })) throw error;
       if (DEBUG) console.log('[Podkey] Signed fetch failed (likely CORS preflight), retrying unsigned');
-      return originalFetch.call(this, url, withoutAuthorization(options, hadHeaders));
+      const retried = await originalFetch.call(this, input, init);
+      unsignedOrigins.add(new URL(href).origin);
+      return retried;
     }
 
-    // Handle 401 retry
-    if (response.status === 401) {
+    // Handle 401 retry. A body that cannot be sent twice is not retried.
+    if (response.status === 401 && body.replayable && retryInput) {
       if (DEBUG) console.log('[Podkey] 401 detected, retrying with NIP-98 auth...');
       try {
         // If the original request followed a redirect, the endpoint that
         // returned 401 is response.url, not the requested url. NIP-98 binds the
         // signature to the `u` tag, so re-sign against the actual final URL.
-        const retryUrl = response.redirected && response.url ? response.url : urlString;
-        const authHeader = await getNip98AuthHeader(retryUrl, method, body);
-        if (authHeader) {
-          const retryOptions = { ...options };
-          setAuthorizationOnOptions(retryOptions, authHeader);
-          const retryResponse = await originalFetch.call(this, retryUrl, retryOptions);
+        const redirectedHref = response.redirected && response.url
+          ? resolveTargetUrl(response.url, document.baseURI)
+          : null;
+        const retryHref = redirectedHref || href;
+        const source = body.fromRequest ? retryInput : body.source;
+        const token = await requestToken(retryHref, method, { hasBody: body.hasBody, hash: hashOf(source) });
+        if (token) {
+          const retryInit = withAuthorization(retryInput, init, token);
+          let retryResponse;
+          if (!isRequest(retryInput)) {
+            retryResponse = await originalFetch.call(this, retryHref, retryInit);
+          } else if (redirectedHref && redirectedHref !== retryInput.url) {
+            retryResponse = await originalFetch.call(this, await requestForUrl(redirectedHref, retryInput, retryInit));
+          } else {
+            retryResponse = await originalFetch.call(this, retryInput, retryInit);
+          }
           if (DEBUG) console.log('[Podkey] NIP-98 retry status:', retryResponse.status);
           return retryResponse;
         }
@@ -262,39 +274,91 @@
     return response;
   };
 
-  // Intercept XMLHttpRequest
-  XMLHttpRequest.prototype.open = function (method, url, ...args) {
-    this._podkeyMethod = method;
-    this._podkeyUrl = url;
-    this._podkeyHasPageAuth = false;
-    return originalXHROpen.apply(this, [method, url, ...args]);
+  // Per-XHR bookkeeping, replaced by every open(). A WeakMap keeps it off the
+  // page's object.
+  const xhrInfo = new WeakMap();
+
+  XMLHttpRequest.prototype.open = function (method, url) {
+    // The async flag is the third argument by position: open(m, u, undefined)
+    // picks the five-argument form, where undefined means false (synchronous).
+    xhrInfo.set(this, {
+      method,
+      url,
+      async: arguments.length < 3 || !!arguments[2],
+      pageAuth: false,
+      pending: false,
+      cancelled: false
+    });
+    return originalXHROpen.apply(this, arguments);
   };
 
   // Track page-set Authorization on XHR so we don't overwrite it in send().
   // setRequestHeader auto-merges values per the XHR spec, but a merged
   // "DPoP xxx, Nostr yyy" still confuses servers that branch on scheme.
-  XMLHttpRequest.prototype.setRequestHeader = function (name, _value) {
-    if (typeof name === 'string' && name.toLowerCase() === 'authorization') {
-      this._podkeyHasPageAuth = true;
-    }
+  XMLHttpRequest.prototype.setRequestHeader = function (name) {
+    const info = xhrInfo.get(this);
+    if (info && typeof name === 'string' && name.toLowerCase() === 'authorization') info.pageAuth = true;
     return originalXHRSetRequestHeader.apply(this, arguments);
   };
 
-  XMLHttpRequest.prototype.send = async function (body) {
-    if (this._podkeyUrl && !this._podkeyHasPageAuth) {
-      try {
-        const authHeader = await getNip98AuthHeader(this._podkeyUrl, this._podkeyMethod, body);
-        if (authHeader) {
-          originalXHRSetRequestHeader.call(this, 'Authorization', authHeader);
-          if (DEBUG) console.log('[Podkey] Added NIP-98 auth to XHR');
-        }
-      } catch (error) {
-        console.error('[Podkey] Error adding NIP-98 auth to XHR:', error);
-      }
-    } else if (this._podkeyHasPageAuth && DEBUG) {
-      console.log('[Podkey] Page set XHR Authorization — skipping injection');
+  // abort() before our deferred send is otherwise a no-op on an opened XHR,
+  // and the request would still go out afterwards.
+  XMLHttpRequest.prototype.abort = function () {
+    const info = xhrInfo.get(this);
+    if (info) info.cancelled = true;
+    return originalXHRAbort.apply(this, arguments);
+  };
+
+  // send() must stay synchronous for the cases where it can: synchronous XHR
+  // returns only after the response, and signing needs a round trip, so it is
+  // never signed. Asynchronous XHR defers the native send until the answer is
+  // in, and returns undefined like the native send.
+  XMLHttpRequest.prototype.send = function (body) {
+    const info = xhrInfo.get(this);
+    if (info && info.pending) {
+      throw new DOMException('The object is in an invalid state.', 'InvalidStateError');
     }
-    return originalXHRSend.apply(this, [body]);
+    if (!info || !info.async || info.pageAuth || this.readyState !== 1) {
+      return originalXHRSend.call(this, body);
+    }
+    const href = resolveTargetUrl(info.url, document.baseURI);
+    if (!href) return originalXHRSend.call(this, body);
+    const origin = new URL(href).origin;
+    // Signing off or host known to refuse it: straight to the native send.
+    if (state && !state.nip98) noticeOnce(origin);
+    if (unsignedOrigins.has(origin) || (state && !state.nip98)) {
+      return originalXHRSend.call(this, body);
+    }
+
+    const xhr = this;
+    info.pending = true;
+    requestToken(href, info.method, { hasBody: isHashableBody(body), hash: () => bodyToHashHex(body) })
+      .catch((error) => {
+        console.error('[Podkey] Error adding NIP-98 auth to XHR:', error);
+        return null;
+      })
+      .then((token) => {
+        info.pending = false;
+        // The page aborted or re-opened it while we waited, or set its own auth.
+        if (info.cancelled || xhrInfo.get(xhr) !== info || xhr.readyState !== 1) return;
+        let signed = false;
+        if (token && !info.pageAuth) {
+          try {
+            originalXHRSetRequestHeader.call(xhr, 'Authorization', token);
+            signed = true;
+          } catch { /* state changed under us: send as is */ }
+        }
+        // A signed cross-origin GET/HEAD that dies with a network error before
+        // any response is most likely a refused preflight (#33): the page sees
+        // this failure, but later requests to that host go unsigned.
+        if (signed && /^(GET|HEAD)$/i.test(info.method || 'GET') && origin !== window.location.origin) {
+          xhr.addEventListener('error', () => unsignedOrigins.add(origin), { once: true });
+        }
+        try {
+          originalXHRSend.call(xhr, body);
+        } catch { /* aborted or re-opened in the meantime */ }
+      });
+    return undefined;
   };
 
   // If the content-script bridge reports the extension context is gone (the
@@ -304,9 +368,11 @@
   // re-injects a fresh interceptor bound to the live extension.
   window.addEventListener('podkey-nip98-disable', function restoreNative () {
     window.removeEventListener('podkey-nip98-disable', restoreNative);
+    window.removeEventListener('podkey-state', onState);
     window.fetch = originalFetch;
     XMLHttpRequest.prototype.open = originalXHROpen;
     XMLHttpRequest.prototype.send = originalXHRSend;
+    XMLHttpRequest.prototype.abort = originalXHRAbort;
     XMLHttpRequest.prototype.setRequestHeader = originalXHRSetRequestHeader;
     if (DEBUG) console.log('[Podkey] Context invalidated — native fetch/XHR restored');
   });

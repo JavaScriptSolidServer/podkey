@@ -1,82 +1,46 @@
 /**
- * Tests for bodyToHashHex — the page-side NIP-98 `payload` body hashing in
+ * Tests for the page-side NIP-98 `payload` body hashing in
  * nip98-interceptor.js. The raw request body never crosses to the background
  * service worker; the page computes its SHA-256 here (the only context where
- * FormData / URLSearchParams / Blob survive intact) and ships only the digest.
+ * FormData / URLSearchParams / Blob survive intact) and ships only the digest,
+ * and only after the worker has answered {needHash:true} for the request.
  *
- * bodyToHashHex is a private function inside the interceptor's page-context
- * IIFE (no ESM export — classic scripts can't import). To exercise the real
- * source it is loaded and run inside a vm sandbox with a minimal page (window,
- * fetch, XHR), and the bodyHash the interceptor emits on the
- * podkey-nip98-request event is captured. This drives the genuine code path
- * (window.fetch wrapper -> getNip98AuthHeader -> bodyToHashHex) rather than a
+ * The interceptor is bundled as shipped (test/helpers/interceptor-page.js) and
+ * run in a vm sandbox; the bodyHash it emits on the podkey-nip98-request
+ * event is captured, so this drives the genuine code path rather than a
  * reimplementation.
  */
 
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createHash, webcrypto } from 'node:crypto';
-import vm from 'node:vm';
+import { createHash } from 'node:crypto';
+import { makePage } from './helpers/interceptor-page.js';
 
 const sha256hex = (input) => createHash('sha256').update(input).digest('hex');
 
-/** Build a fresh sandboxed page with the interceptor installed. */
-function makeInterceptedPage () {
-  const src = readFileSync(new URL('../src/nip98-interceptor.js', import.meta.url), 'utf8');
-  const bus = new EventTarget();
-  const win = {
-    __podkey_nip98_intercepted: false,
-    addEventListener: (...a) => bus.addEventListener(...a),
-    removeEventListener: (...a) => bus.removeEventListener(...a),
-    dispatchEvent: (e) => bus.dispatchEvent(e),
-    // originalFetch: a stub the wrapper calls after deciding on auth.
-    fetch: async () => ({ status: 200, redirected: false, url: '' })
-  };
-
-  // Echo every nip98 request back immediately so the fetch wrapper resolves,
-  // recording the detail (which carries bodyHash) for assertions.
-  const requests = [];
-  bus.addEventListener('podkey-nip98-request', (e) => {
-    requests.push(e.detail);
-    bus.dispatchEvent(new CustomEvent('podkey-nip98-response', { detail: { id: e.detail.id, result: null } }));
-  });
-
-  // Minimal XHR so the interceptor can patch its prototype without throwing.
-  function XHR () {}
-  XHR.prototype = { open () {}, send () {}, setRequestHeader () {} };
-
-  const sandbox = {
-    window: win,
-    XMLHttpRequest: XHR,
-    crypto: webcrypto,
-    CustomEvent, Headers, Request, TextEncoder,
-    Blob, URLSearchParams, ArrayBuffer, Uint8Array, Uint16Array, Array, Object,
-    console, setTimeout, clearTimeout
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(src, sandbox);
-
+/** An interceptor page plus helpers for what it asked the worker. */
+async function makeInterceptedPage (opts) {
+  const page = await makePage(opts);
   return {
-    /** Issue a fetch through the wrapped fetch and return the captured bodyHash. */
+    page,
+    /** Issue a fetch and return the bodyHash it sent in the second phase ('' for none). */
     async fetchAndGetHash (init) {
-      requests.length = 0;
-      await win.fetch('https://pod.test/r', init);
-      assert.equal(requests.length, 1, 'interceptor should emit exactly one nip98 request');
-      return requests[0].bodyHash;
+      page.requests.length = 0;
+      await page.fetch('https://pod.test/r', init);
+      return page.requests.find((r) => r.bodyHash !== undefined)?.bodyHash ?? '';
     },
     /** Issue a fetch and return whether any nip98 request was emitted. */
     async fetchEmitsRequest (input, init) {
-      requests.length = 0;
-      await win.fetch(input, init);
-      return requests.length > 0;
+      page.requests.length = 0;
+      await page.fetch(input, init);
+      return page.requests.length > 0;
     }
   };
 }
 
 describe('bodyToHashHex (NIP-98 page-side body hashing)', () => {
   let page;
-  before(() => { page = makeInterceptedPage(); });
+  before(async () => { page = await makeInterceptedPage(); });
 
   it('hashes a string body to its sha-256 hex', async () => {
     const body = '{"hello":"world"}';
@@ -136,7 +100,7 @@ describe('bodyToHashHex (NIP-98 page-side body hashing)', () => {
 
 describe('interceptor honors a page-set Authorization (no NIP-98 injection)', () => {
   let page;
-  before(() => { page = makeInterceptedPage(); });
+  before(async () => { page = await makeInterceptedPage(); });
 
   it('does not emit a nip98 request when init.headers already has Authorization', async () => {
     const emitted = await page.fetchEmitsRequest('https://pod.test/r', {
@@ -148,5 +112,51 @@ describe('interceptor honors a page-set Authorization (no NIP-98 injection)', ()
   it('emits a nip98 request when no Authorization is present', async () => {
     const emitted = await page.fetchEmitsRequest('https://pod.test/r', { method: 'GET' });
     assert.equal(emitted, true);
+  });
+});
+
+describe('two-phase hashing: nothing is hashed until the worker asks', () => {
+  it('sends hasBody without a hash first, then the hash only after needHash', async () => {
+    const { page } = await makeInterceptedPage();
+    await page.fetch('https://pod.test/r', { method: 'PUT', body: 'hello' });
+    assert.equal(page.requests.length, 2);
+    assert.equal(page.requests[0].hasBody, true);
+    assert.equal(page.requests[0].bodyHash, undefined);
+    assert.equal(page.requests[1].bodyHash, sha256hex('hello'));
+  });
+
+  it('never reads a Blob body when the worker answers without needHash', async () => {
+    const { page } = await makeInterceptedPage({ worker: () => ({ token: 'Nostr t' }) });
+    let read = false;
+    const blob = new Blob(['x']);
+    blob.arrayBuffer = async () => { read = true; return new ArrayBuffer(1); };
+    await page.fetch('https://pod.test/r', { method: 'PUT', body: blob });
+    assert.equal(read, false, 'a request the worker would not hash must not read the Blob');
+    assert.equal(page.requests.length, 1);
+  });
+
+  it('never reads a body for a request the worker will not sign', async () => {
+    const { page } = await makeInterceptedPage({ worker: () => null });
+    let read = false;
+    const blob = new Blob(['x']);
+    blob.arrayBuffer = async () => { read = true; return new ArrayBuffer(1); };
+    await page.fetch('https://pod.test/r', { method: 'PUT', body: blob });
+    assert.equal(read, false);
+  });
+
+  it('hashes the body of a Request input from a clone, leaving the sent body intact', async () => {
+    const { page } = await makeInterceptedPage();
+    const req = new Request('https://pod.test/r', { method: 'PUT', body: 'from-request' });
+    await page.fetch(req);
+    assert.equal(page.requests[1].bodyHash, sha256hex('from-request'));
+    assert.equal(page.wire[0].body, 'from-request', 'the body still goes out');
+  });
+
+  it('does not hash a ReadableStream body (no canonical hash, no payload tag)', async () => {
+    const { page } = await makeInterceptedPage();
+    const stream = new ReadableStream({ start (c) { c.enqueue(new TextEncoder().encode('s')); c.close(); } });
+    await page.fetch('https://pod.test/r', { method: 'PUT', body: stream, duplex: 'half' });
+    assert.equal(page.requests.length, 1);
+    assert.equal(page.requests[0].hasBody, false);
   });
 });

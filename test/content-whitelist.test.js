@@ -10,7 +10,10 @@
  *
  * injected.js runs at import time against the DOM and chrome.runtime, so the
  * test mounts minimal window/document/chrome and then drives it via the
- * podkey-request / podkey-response CustomEvents the provider uses.
+ * podkey-request / podkey-response CustomEvents the provider uses. The same
+ * file covers the rest of the bridge: PAGE_HELLO / PAGE_STATE, the two-phase
+ * NIP-98 relay and the notice. The bridge no longer injects scripts or reads
+ * chrome.storage; the worker registers it and pushes state.
  */
 
 import { describe, it, before, beforeEach } from 'node:test';
@@ -19,6 +22,10 @@ import assert from 'node:assert/strict';
 const ORIGIN = 'https://app.test';
 const bus = new EventTarget();
 const forwarded = [];
+const attributes = {};
+let pushState; // the PAGE_STATE listener the bridge registered
+let helloSeen = false;
+let hello; // what the worker answers PAGE_HELLO with
 
 before(async () => {
   global.window = {
@@ -28,15 +35,19 @@ before(async () => {
     location: { origin: ORIGIN }
   };
   global.document = {
-    createElement: () => ({ set src (_v) {}, set onload (_v) {}, set onerror (_v) {}, remove () {} }),
-    head: { appendChild () {} },
-    documentElement: { appendChild () {} }
+    documentElement: { setAttribute: (k, v) => { attributes[k] = v; } }
   };
+  hello = { nip98: true, sidestr: false };
   global.chrome = {
+    // no storage and no scripting: the bridge must not need either
     runtime: {
-      getURL: (p) => 'chrome-extension://test/' + p,
+      id: 'ext-id',
+      onMessage: { addListener: (fn) => { pushState = fn; } },
       sendMessage: async (message) => {
         forwarded.push(message);
+        if (message.type === 'PAGE_HELLO') { helloSeen = true; return hello; }
+        if (message.type === 'NIP98_NOTICE') return undefined;
+        if (message.type === 'CREATE_NIP98_AUTH_HEADER') return nip98Answer(message);
         if (message.type === 'GET_PUBLIC_KEY') return 'a'.repeat(64);
         if (message.type === 'SIGN_EVENT') return { ...message.event, id: 'i'.repeat(64), sig: 's'.repeat(128) };
         if (message.type === 'SIDESTR_SIGN_TRANSACTION' && message.tx === 'refuse') return { error: 'Input is not your coin', code: 'not-yours' };
@@ -51,6 +62,22 @@ before(async () => {
 beforeEach(() => { forwarded.length = 0; });
 
 let seq = 0;
+let nip98Answer = () => null;
+/** Dispatch a podkey-nip98-request and resolve with the matching response detail. */
+function nip98 (detail) {
+  const id = `n-${++seq}`;
+  return new Promise((resolve) => {
+    const handler = (e) => {
+      if (e.detail.id !== id) return;
+      bus.removeEventListener('podkey-nip98-response', handler);
+      resolve(e.detail);
+    };
+    bus.addEventListener('podkey-nip98-response', handler);
+    bus.dispatchEvent(new CustomEvent('podkey-nip98-request', { detail: { id, ...detail } }));
+  });
+}
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
 /** Dispatch a podkey-request and resolve with the matching podkey-response. */
 function request (detail) {
   const id = `req-${++seq}`;
@@ -162,6 +189,89 @@ describe('content-script field stripping (only safe fields forwarded)', () => {
       const res = await request({ type, digests: ['00'.repeat(32)] });
       assert.equal(res.error, 'Unknown request type');
     }
+    assert.equal(forwarded.length, 0);
+  });
+});
+
+describe('bridge: state', () => {
+  it('sent PAGE_HELLO on load and mirrored the answer to the page', async () => {
+    // the import ran before beforeEach cleared `forwarded`; the effects remain
+    assert.equal(helloSeen, true);
+    assert.equal(attributes['data-podkey-sidestr'], 'off');
+  });
+
+  it('PAGE_STATE from the extension sets the attribute and re-dispatches podkey-state', async () => {
+    const seen = [];
+    bus.addEventListener('podkey-state', (e) => seen.push(e.detail));
+    pushState({ type: 'PAGE_STATE', nip98: false, sidestr: true }, { id: 'ext-id' });
+    assert.equal(attributes['data-podkey-sidestr'], 'on');
+    assert.deepEqual({ ...seen[0] }, { nip98: false, sidestr: true });
+  });
+
+  it('ignores PAGE_STATE from any other sender, and malformed pushes', () => {
+    const seen = [];
+    bus.addEventListener('podkey-state', (e) => seen.push(e.detail));
+    pushState({ type: 'PAGE_STATE', nip98: true, sidestr: true }, { id: 'other-ext' });
+    pushState({ type: 'PAGE_STATE', nip98: 'yes', sidestr: true }, { id: 'ext-id' });
+    pushState({ type: 'SOMETHING_ELSE', nip98: true, sidestr: true }, { id: 'ext-id' });
+    assert.equal(seen.length, 0);
+  });
+});
+
+describe('bridge: NIP-98 relay (two phases)', () => {
+  it('forwards url, method and hasBody; no bodyHash in phase one', async () => {
+    nip98Answer = () => ({ needHash: true });
+    const res = await nip98({ url: 'https://pod.test/r', method: 'PUT', hasBody: true });
+    assert.deepEqual({ ...res.result }, { needHash: true });
+    assert.deepEqual(forwarded[0], { type: 'CREATE_NIP98_AUTH_HEADER', url: 'https://pod.test/r', method: 'PUT', hasBody: true });
+  });
+
+  it('forwards a well-formed bodyHash and returns the token object', async () => {
+    nip98Answer = () => ({ token: 'Nostr abc' });
+    const hash = 'ab'.repeat(32);
+    const res = await nip98({ url: 'https://pod.test/r', method: 'PUT', hasBody: true, bodyHash: hash });
+    assert.deepEqual({ ...res.result }, { token: 'Nostr abc' });
+    assert.equal(forwarded[0].bodyHash, hash);
+  });
+
+  it('drops a malformed bodyHash and treats a non-true hasBody as false', async () => {
+    nip98Answer = () => null;
+    await nip98({ url: 'https://pod.test/r', method: 'GET', hasBody: 'yes', bodyHash: 'not-hex' });
+    assert.equal(forwarded[0].hasBody, false);
+    assert.equal('bodyHash' in forwarded[0], false);
+  });
+
+  it('refuses a request whose url or method is not a string, without asking the worker', async () => {
+    const res = await nip98({ url: { evil: 1 }, method: 'GET' });
+    assert.equal(res.result, null);
+    assert.equal(forwarded.length, 0);
+  });
+
+  it('passes on only the three documented answers', async () => {
+    nip98Answer = () => ({ token: 'Nostr x', extra: 'leak', privateKey: 'k' });
+    assert.deepEqual({ ...(await nip98({ url: 'https://p.test/', method: 'GET' })).result }, { token: 'Nostr x' });
+    nip98Answer = () => ({ error: 'boom' });
+    assert.equal((await nip98({ url: 'https://p.test/', method: 'GET' })).result, null);
+    nip98Answer = () => 'Nostr bare-string';
+    assert.equal((await nip98({ url: 'https://p.test/', method: 'GET' })).result, null);
+  });
+});
+
+describe('bridge: NIP-98 notice', () => {
+  const notice = async (targetOrigin) => {
+    bus.dispatchEvent(new CustomEvent('podkey-nip98-notice', { detail: { targetOrigin } }));
+    await tick();
+  };
+
+  it('relays a valid origin to the worker as NIP98_NOTICE', async () => {
+    await notice('https://pod.test');
+    assert.deepEqual(forwarded, [{ type: 'NIP98_NOTICE', targetOrigin: 'https://pod.test' }]);
+  });
+
+  it('drops anything that is not an origin', async () => {
+    await notice('https://pod.test/path');
+    await notice('not a url');
+    await notice(undefined);
     assert.equal(forwarded.length, 0);
   });
 });

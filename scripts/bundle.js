@@ -33,6 +33,19 @@ async function bundle () {
       }
     });
 
+    // The page-world interceptor is a classic script with no imports at
+    // runtime, so the shared header helpers are bundled in (one copy, #7).
+    await build({
+      entryPoints: [join(rootDir, 'src/nip98-interceptor.js')],
+      bundle: true,
+      outfile: join(rootDir, 'src/nip98-interceptor.bundle.js'),
+      format: 'iife',
+      platform: 'browser',
+      target: 'es2020',
+      sourcemap: false,
+      minify: false
+    });
+
     await build({
       entryPoints: [join(rootDir, 'popup/popup.js')],
       bundle: true,
@@ -45,7 +58,7 @@ async function bundle () {
     });
 
     console.log('✅ Background service worker bundled successfully!');
-    console.log('   Output: src/background.bundle.js\n');
+    console.log('   Output: src/background.bundle.js, src/nip98-interceptor.bundle.js\n');
 
     // Update manifest.json to use bundled file
     const manifestPath = join(rootDir, 'manifest.json');
