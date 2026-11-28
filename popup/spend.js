@@ -12,6 +12,7 @@
  */
 
 import * as core from '../src/sidestr/core.js';
+import { hexToNpub } from '../src/keyformat.js';
 import * as settings from '../src/sidestr/settings.js';
 
 const storage = chrome.storage.local;
@@ -100,9 +101,7 @@ function fetchNames (pubkeys, lib, onName) {
       if (!ok || (best.get(ev.pubkey)?.created_at ?? 0) >= ev.created_at) return;
       best.set(ev.pubkey, ev);
       let p; try { p = JSON.parse(ev.content); } catch { return; }
-      // drop control characters and the invisible and bidi marks a name could hide behind
-      // eslint-disable-next-line no-control-regex
-      const name = String(p?.display_name || p?.name || '').replace(/[\u0000-\u001f\u200b-\u200f\u202a-\u202e]/g, '').trim().slice(0, 48);
+      const name = core.cleanText(p?.display_name || p?.name, 48);
       if (name) onName(ev.pubkey, name);
     };
     ws.onerror = () => {};
@@ -128,28 +127,34 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   const pin = $('signerPin');
   if (pinned) { pin.textContent = 'same as before'; pin.className = 'pill safe'; }
   else { pin.textContent = 'first spend here: Podkey will remember it'; pin.className = 'pill warn'; }
+  // first spend: this key is what Podkey will pin, so it is shown whole, to compare with where the chain's operator publishes it
+  $('signerFirst').hidden = Boolean(pinned);
+  $('signerFull').textContent = hexToNpub(signer);
+  $('signerHex').textContent = signer;
 
   // sending
   const list = $('sending'); list.replaceChildren();
   const nameSlots = new Map();
-  const others = reviewed.outputs.filter((o) => o.kind !== 'change' && o.kind !== 'asset-record');
+  const others = core.sendingOutputs(reviewed.outputs);
   if (!others.length) list.append(el('li', 'who-sub', 'Nothing goes to anyone else: this only rearranges your own coins.'));
   for (const o of others) {
     const li = el('li'); const who = el('div', 'who'); const amounts = el('div', 'amounts');
     if (o.kind === 'key') {
+      // the key is the payee; a name is the key's own claim and only ever a second line
       const name = el('div', 'who-name', short(o.npub, 14, 8)); name.title = o.npub;
-      const sub = el('div', 'who-sub', o.npub); sub.hidden = true;
-      who.append(name, sub);
+      const sub = el('div', 'who-sub', o.npub);
+      const alias = el('div', 'who-sub'); alias.hidden = true;
+      who.append(name, sub, alias);
       if (!nameSlots.has(o.pubkey)) nameSlots.set(o.pubkey, []);
-      nameSlots.get(o.pubkey).push({ name, sub });
+      nameSlots.get(o.pubkey).push(alias);
     } else if (o.kind === 'script') {
       who.append(el('div', 'who-name', o.address ? short(o.address, 16, 8) : 'A script'), el('div', 'who-sub', o.address ?? o.script));
     } else if (o.kind === 'pegout') {
-      who.append(el('div', 'who-name', 'Peg-out to the parent chain'), el('div', 'who-sub', o.to));
-    } else if (o.kind === 'burn') {
-      who.append(el('div', 'who-name', 'Burned'), el('div', 'who-sub', o.text ?? o.script));
+      who.append(el('div', 'who-name', 'Peg-out to the parent chain'), el('div', 'who-sub', core.cleanText(o.to)));
+    } else if (o.kind === 'burn' || o.kind === 'asset-record') { // an asset record that carries sats burns them
+      who.append(el('div', 'who-name', 'Burned'), el('div', 'who-sub', o.text == null ? o.script : core.cleanText(o.text)));
     } else {
-      who.append(el('div', 'who-name', 'Note on the chain'), el('div', 'who-sub', o.text ?? o.script));
+      who.append(el('div', 'who-name', 'Note on the chain'), el('div', 'who-sub', o.text == null ? o.script : core.cleanText(o.text)));
     }
     if (o.assets.length) {
       amounts.append(el('div', 'amount-main', o.assets.map(assetText).join(' + ')));
@@ -160,7 +165,7 @@ function render ({ req, opened, reviewed, pinned, lib }) {
     li.append(who, amounts); list.append(li);
   }
   fetchNames([...nameSlots.keys()], lib, (pubkey, nm) => {
-    for (const { name, sub } of nameSlots.get(pubkey) ?? []) { name.textContent = nm; sub.hidden = false; }
+    for (const alias of nameSlots.get(pubkey) ?? []) { alias.textContent = core.selfChosenName(nm); alias.hidden = false; }
   });
 
   // back to you
@@ -201,7 +206,7 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   $('txid').textContent = reviewed.txid;
   $('inputs').replaceChildren(...reviewed.inputs.map((i) => el('li', null, `${short(i.key, 16, 4)} · ${sats(i.value)}${i.carries.length ? ` · ${i.carries.map(assetText).join(', ')}` : ''}`)));
   const recs = reviewed.outputs.filter((o) => o.kind === 'asset-record');
-  $('records').replaceChildren(...(recs.length ? recs.map((o) => el('li', null, o.text)) : [el('li', null, 'none')]));
+  $('records').replaceChildren(...(recs.length ? recs.map((o) => el('li', null, core.recordLine(o))) : [el('li', null, 'none')]));
   $('mirror').textContent = mirror;
 
   const sign = $('sign');
@@ -270,10 +275,7 @@ $('signedClose').addEventListener('click', () => window.close());
 
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (!$('optIn').hidden) {
-    e.preventDefault();
-    $('optInNo').click();
-  } else if (!$('review').hidden && !$('reject').disabled) {
+  if (!$('review').hidden && !$('reject').disabled) {
     e.preventDefault();
     $('reject').click();
   } else if (!$('failure').hidden) {
@@ -284,19 +286,6 @@ window.addEventListener('keydown', (e) => {
     window.close();
   }
 });
-
-// ---- opt-in ---------------------------------------------------------------
-
-// Spends are off until the person turns them on. A site that asks while they
-// are off gets this, in Podkey's own window, rather than a dead end.
-function askToTurnOn () {
-  return new Promise((resolve) => {
-    $('loading').hidden = true; $('optIn').hidden = false;
-    $('optInNo').focus(); // the safe choice is the default, as Deny is elsewhere
-    $('optInYes').onclick = () => { $('optIn').hidden = true; $('loading').hidden = false; resolve(true); };
-    $('optInNo').onclick = () => resolve(false);
-  });
-}
 
 // ---- main -----------------------------------------------------------------
 
@@ -327,18 +316,12 @@ async function main () {
     $('origin').textContent = req.origin;
     $('loadingChain').textContent = req.chain;
     startCountdown(req.expiresAt);
-    let s = await settings.load(storage);
-    if (!s.enabled) {
-      $('optInOrigin').textContent = req.origin;
-      if (!(await askToTurnOn())) {
-        finishWith({ error: { code: 'unsupported', message: 'Sidechain spends are turned off in Podkey' } });
-        window.close();
-        return;
-      }
-      s = await settings.enable(storage);
-    }
+    const s = await settings.load(storage);
+    // the background refuses a request while spends are off; this covers them being switched off since
+    if (!s.enabled) throw Object.assign(new Error("Sidechain spends are turned off in Podkey. Turn them on under Sidechain spends in Podkey's settings."), { code: 'unsupported' });
     step('stepFind');
-    const lib = await core.loadLib();
+    // bundled, so the vendored engine is found from the page, not from the bundle's own URL
+    const lib = await core.loadLib(new URL('../vendor/sidestr/', location.href));
     const pinned = s.chains[req.chain]?.signer ?? null;
     const { opened, view } = await openWithCache(lib, req.chain, pinned);
     step('stepReview');

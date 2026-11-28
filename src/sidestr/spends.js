@@ -9,21 +9,25 @@
  * (SIDESTR_SIGN_DIGESTS, once) and reports the outcome (SIDESTR_DONE). The
  * key never leaves the background; the window never sees it.
  *
+ * Spends are opt-in (the popup's settings), checked here before anything opens,
+ * and an origin has one spend open at a time, so a page cannot pile up windows.
  * Every spend opens the window: trust given to an origin for events does not
  * extend to spends. Closing the window rejects; so does silence.
  *
  * Dependencies are passed in so Node can test this without chrome.*.
  */
 
-import { SpendError, checkRequest } from './request.js';
+import { SpendError, checkRequest, inputCount } from './request.js';
+import { load as loadSettings } from './settings.js';
 
 /** The window closes itself with a rejection after this long. */
 export const SPEND_WINDOW_MS = 4 * 60 * 1000;
 /** At most this many inputs are signed in one request. */
 export const MAX_INPUTS = 500;
 
-export function createSpends ({ ensureUnlocked, getKeypair, signSighashes, openWindow, now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, randomId = () => crypto.randomUUID() }) {
-  const pending = new Map(); // id -> { origin, chain, tx, pub, windowId, signed, settle }
+export function createSpends ({ storage = globalThis.chrome?.storage?.local, ensureUnlocked, getKeypair, signSighashes, openWindow, now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, randomId = () => crypto.randomUUID() }) {
+  const pending = new Map(); // id -> { origin, chain, tx, inputs, pub, windowId, signed, settle }
+  const busy = new Set(); // origins with a spend in flight, reserved before the first await
 
   function settle (id, outcome) {
     const p = pending.get(id); if (!p) return false;
@@ -34,20 +38,30 @@ export function createSpends ({ ensureUnlocked, getKeypair, signSighashes, openW
   async function request ({ chain, tx }, origin) {
     const req = checkRequest({ chain, tx });
     if (typeof origin !== 'string' || !origin) throw new SpendError('invalid', 'No origin for this request');
-    try { await ensureUnlocked(); } catch (e) { throw new SpendError('unavailable', e.message); }
-    const keypair = await getKeypair();
-    if (!keypair || !/^[0-9a-f]{64}$/.test(keypair.publicKey ?? '')) throw new SpendError('unavailable', 'No key in Podkey');
-    const id = randomId();
-    return new Promise((resolve, reject) => {
-      const entry = {
-        origin, chain: req.chain, tx: req.tx, pub: keypair.publicKey, windowId: null, signed: false, opened: now(),
-        settle: (o) => (o.error ? reject(o.error) : resolve(o.result))
-      };
-      entry.timer = setTimer(() => settle(id, { error: new SpendError('rejected', 'The spend window timed out') }), SPEND_WINDOW_MS + 15_000);
-      pending.set(id, entry);
-      Promise.resolve(openWindow(id)).then((windowId) => { if (pending.has(id)) entry.windowId = windowId ?? null; })
-        .catch((e) => settle(id, { error: new SpendError('unavailable', `Could not open the spend window: ${e.message}`) }));
-    });
+    const inputs = inputCount(req.tx);
+    if (busy.has(origin)) throw new SpendError('unavailable', 'A spend from this site is already open in Podkey. Finish or close it first.');
+    busy.add(origin);
+    try {
+      // fail closed: spends are off unless the settings say they are on
+      const enabled = storage ? (await loadSettings(storage)).enabled : false;
+      if (!enabled) throw new SpendError('unsupported', "Sidechain spends are turned off in Podkey. Turn them on under Sidechain spends in Podkey's settings, then ask again.");
+      try { await ensureUnlocked(); } catch (e) { throw new SpendError('unavailable', e.message); }
+      const keypair = await getKeypair();
+      if (!keypair || !/^[0-9a-f]{64}$/.test(keypair.publicKey ?? '')) throw new SpendError('unavailable', 'No key in Podkey');
+      const id = randomId();
+      return await new Promise((resolve, reject) => {
+        const entry = {
+          origin, chain: req.chain, tx: req.tx, inputs, pub: keypair.publicKey, windowId: null, signed: false, opened: now(),
+          settle: (o) => (o.error ? reject(o.error) : resolve(o.result))
+        };
+        entry.timer = setTimer(() => settle(id, { error: new SpendError('rejected', 'The spend window timed out') }), SPEND_WINDOW_MS + 15_000);
+        pending.set(id, entry);
+        Promise.resolve(openWindow(id)).then((windowId) => { if (pending.has(id)) entry.windowId = windowId ?? null; })
+          .catch((e) => settle(id, { error: new SpendError('unavailable', `Could not open the spend window: ${e.message}`) }));
+      });
+    } finally {
+      busy.delete(origin);
+    }
   }
 
   /** From the spend window: what it is to review. */
@@ -60,7 +74,7 @@ export function createSpends ({ ensureUnlocked, getKeypair, signSighashes, openW
   async function signDigests (id, digests) {
     const p = pending.get(id); if (!p) throw new SpendError('unavailable', 'This spend request is no longer open');
     if (p.signed) throw new SpendError('invalid', 'This spend has already been signed');
-    if (!Array.isArray(digests) || digests.length < 1 || digests.length > MAX_INPUTS) throw new SpendError('invalid', 'One sighash per input');
+    if (!Array.isArray(digests) || digests.length < 1 || digests.length > MAX_INPUTS || digests.length !== p.inputs) throw new SpendError('invalid', 'One sighash per input');
     p.signed = true;
     const keypair = await getKeypair();
     if (!keypair || keypair.publicKey !== p.pub) throw new SpendError('unavailable', 'The key changed while the spend was open');
