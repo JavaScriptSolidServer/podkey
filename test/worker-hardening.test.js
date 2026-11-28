@@ -470,7 +470,8 @@ describe('page-supplied event fields', () => {
     ['a tag that is not an array', { ...GOOD, tags: ['x'] }],
     ['a tag value that is not a string', { ...GOOD, tags: [['t', 5]] }],
     ['content that is not a string', { ...GOOD, content: 12 }],
-    ['a missing content', { kind: 1, created_at: 1, tags: [] }],
+    ['content that is null', { ...GOOD, content: null }],
+    ['tags that are null', { ...GOOD, tags: null }],
     ['no event', undefined],
     ['an event that is a string', 'x']
   ];
@@ -481,6 +482,14 @@ describe('page-supplied event fields', () => {
       assert.equal(windowsCreated.length, 0);
     });
   }
+
+  it('defaults a missing tags and content to empty', async () => {
+    const origin = site();
+    await addTrustedOrigin(origin);
+    const signed = await send({ type: 'SIGN_EVENT', event: { kind: 1, created_at: 1700000000 } }, pageSender(origin));
+    assert.deepEqual([signed.tags, signed.content], [[], '']);
+    assert.equal(signed.id, getEventHash(signed));
+  });
 
   it('signs only the four fields, and the id matches what is returned', async () => {
     const origin = site();
