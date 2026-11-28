@@ -68,7 +68,11 @@ describe('first spend needs a backed tip', () => {
   const harness = ({ height, headerAt, mirror = 'https://mirror.example/chain' }) => {
     const fakeLib = {
       announce: {
-        findChain: async ({ fetchJson }) => { await fetchJson?.('https://mirror.example/chain.json').catch(() => {}); return { mirror, chain: {}, tip: { pubkey: SIGNER, tip: 5, headersHex: ['aa', 'BB'] } }; },
+        findChain: async ({ fetchJson }) => {
+          // a candidate on this machine is refused before any request is made
+          await assert.rejects(fetchJson('https://127.0.0.1/chain.json'), /private or local/);
+          await assert.rejects(fetchJson('http://mirror.example/chain.json'), /https/);
+          return { mirror, chain: {}, tip: { pubkey: SIGNER, tip: 5, headersHex: ['aa', 'BB'] } }; },
         fetchLatestTip: async () => null,
         judgeMirror: () => ({ ok: true, note: 'matches' })
       },

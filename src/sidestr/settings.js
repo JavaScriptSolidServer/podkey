@@ -2,7 +2,8 @@
  * Podkey - sidestr settings: opt-in, the chains in use, and the cache
  *
  * Sidechain spends are off until the person turns them on, either in the
- * popup's settings or in the spend window when a site first asks. Each chain
+ * popup's settings (the background refuses a site's request while they are
+ * off). Each chain
  * used is listed with the signer Podkey settled on the first time (a chain id
  * is a name, not a proof), and its validated state is cached so the next spend
  * checks only the blocks since. Forgetting a chain, or turning spends off,
