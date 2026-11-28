@@ -42,7 +42,7 @@ const keepalive = setInterval(() => send({ type: 'SIDESTR_KEEPALIVE', id }).catc
 
 // ---- small formatters -----------------------------------------------------
 
-const sats = (n) => `${n.toLocaleString('en-GB')} sat${n === 1 ? '' : 's'}`;
+const sats = (n) => `${n.toLocaleString()} sat${n === 1 ? '' : 's'}`;
 const short = (s, head = 12, tail = 6) => (s.length > head + tail + 1 ? `${s.slice(0, head)}…${s.slice(-tail)}` : s);
 const assetText = (a) => `${core.formatAsset(a.amount, a.decimals)} ${a.ticker}`;
 function el (tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -121,8 +121,8 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   const blocks = ex.tip().height + 1;
   const resumed = opened.fromCache;
   $('chainCheck').textContent = resumed == null
-    ? `✓ ${blocks.toLocaleString('en-GB')} blocks checked by Podkey · ${mirrorNote}`
-    : `✓ ${(blocks - resumed - 1).toLocaleString('en-GB')} new blocks checked by Podkey, ${(resumed + 1).toLocaleString('en-GB')} from your last visit · ${mirrorNote}`;
+    ? `✓ ${blocks.toLocaleString()} blocks checked by Podkey · ${mirrorNote}`
+    : `✓ ${(blocks - resumed - 1).toLocaleString()} new blocks checked by Podkey, ${(resumed + 1).toLocaleString()} from your last visit · ${mirrorNote}`;
   $('signer').textContent = short(signer, 8, 8);
   $('signer').title = signer;
   const pin = $('signerPin');
@@ -165,11 +165,11 @@ function render ({ req, opened, reviewed, pinned, lib }) {
 
   // back to you
   const change = reviewed.outputs.filter((o) => o.kind === 'change');
+  $('backCard').hidden = change.length === 0;
   if (change.length) {
     const back = change.reduce((s, o) => s + o.value, 0);
     const assetsBack = sumAssets(change.map((o) => o.assets));
     $('back').textContent = [sats(back), ...assetsBack.map(assetText)].join(' + ');
-    $('backCard').hidden = false;
   }
 
   // fee and total
@@ -178,8 +178,9 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   const leavingAssets = sumAssets([...others.map((o) => o.assets), reviewed.destroyed.map((d) => ({ ...d, ...labelOf(reviewed, d.asset) }))]);
   $('total').textContent = [...leavingAssets.map(assetText), sats(leavingSats)].join(' + ');
 
-  if (reviewed.inputs.some((i) => i.carries.length) || others.some((o) => o.assets.length)) {
-    $('assetNote').hidden = false;
+  const hasAssets = reviewed.inputs.some((i) => i.carries.length) || others.some((o) => o.assets.length);
+  $('assetNote').hidden = !hasAssets;
+  if (hasAssets) {
     $('assetNote').textContent = reviewed.assetMode === 'rule'
       ? `${ex.chain.id} enforces its assets: every node checks these amounts.`
       : `Assets on ${ex.chain.id} are kept by their holders' records; the chain itself does not enforce them. Podkey read them from every block.`;
@@ -187,10 +188,13 @@ function render ({ req, opened, reviewed, pinned, lib }) {
 
   // warnings: anything that destroys or burns needs an explicit tick
   const severe = reviewed.warnings.filter((w) => ['destroys', 'breaks', 'burn', 'pegout'].includes(w.kind));
+  $('warnings').hidden = reviewed.warnings.length === 0;
+  $('ackRow').hidden = severe.length === 0;
+  $('ack').checked = false;
   if (reviewed.warnings.length) {
-    $('warnings').hidden = false;
     $('warningList').replaceChildren(...reviewed.warnings.map((w) => el('li', null, w.text)));
-    $('ackRow').hidden = !severe.length;
+  } else {
+    $('warningList').replaceChildren();
   }
 
   // details
@@ -201,9 +205,12 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   $('mirror').textContent = mirror;
 
   const sign = $('sign');
+  sign.textContent = 'Sign';
+  $('reject').disabled = false;
   const ready = () => { sign.disabled = severe.length > 0 && !$('ack').checked; };
-  $('ack').addEventListener('change', ready); ready();
-  sign.addEventListener('click', () => doSign({ req, opened, reviewed, pinned, lib }));
+  $('ack').onchange = ready;
+  ready();
+  sign.onclick = () => doSign({ req, opened, reviewed, pinned, lib });
 }
 
 function labelOf (reviewed, asset) {
@@ -257,6 +264,25 @@ $('forget').addEventListener('click', async () => {
 $('reject').addEventListener('click', () => {
   finishWith({ error: { code: 'rejected', message: 'You rejected the spend' } });
   window.close();
+});
+
+$('signedClose').addEventListener('click', () => window.close());
+
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('optIn').hidden) {
+    e.preventDefault();
+    $('optInNo').click();
+  } else if (!$('review').hidden && !$('reject').disabled) {
+    e.preventDefault();
+    $('reject').click();
+  } else if (!$('failure').hidden) {
+    e.preventDefault();
+    $('close').click();
+  } else if (!$('signed').hidden) {
+    e.preventDefault();
+    window.close();
+  }
 });
 
 // ---- opt-in ---------------------------------------------------------------

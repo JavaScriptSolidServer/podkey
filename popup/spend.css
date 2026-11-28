@@ -6,7 +6,12 @@
  */
 
 body {
-  width: 440px;
+  width: 100%;
+  min-height: 100vh;
+}
+
+.spend {
+  padding: 16px 16px 14px;
 }
 
 .spend [hidden] {
@@ -65,7 +70,7 @@ body {
   position: relative;
   padding: 5px 0 5px 24px;
   font-size: 13px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .step::before {

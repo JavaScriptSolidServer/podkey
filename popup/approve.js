@@ -2,18 +2,22 @@
  * Podkey - Signing Approval Popup
  * Presents signing requests to the user for explicit approval/denial.
  *
- * Security contract (must stay byte-equivalent in effect):
+ * Security contract:
  *   - Read requestId/origin/action/preview from the query string.
  *   - On a choice: chrome.runtime.sendMessage(
- *       { type: 'APPROVE_SIGNING', requestId, approved: <bool> }).
- *   - Closing the popup (beforeunload) sends approved:false (closing = deny).
+ *       { type: 'APPROVE_SIGNING', requestId, approved: <bool>, trust: <bool> }).
+ *   - Closing the popup (beforeunload) or pressing Escape sends approved:false.
  *   - A 60-second auto-deny countdown denies if the user does nothing.
+ *   - A brief anti-clickjacking grace delay keeps Approve disabled on initial paint.
  *
- * The displayed origin and payload come from web pages and are treated as
- * hostile strings: only ever written via textContent, never innerHTML.
+ * All origin and payload strings come from web pages and are written strictly
+ * via textContent, never innerHTML.
  */
 
+import { summarizePreview } from '../src/event-preview.js';
+
 const APPROVAL_TIMEOUT_MS = 60_000;
+const APPROVE_GRACE_MS = 350;
 
 const params = new URLSearchParams(window.location.search);
 const requestId = params.get('id');
@@ -22,16 +26,17 @@ const action = params.get('action') || 'sign';
 const preview = params.get('preview') || '';
 
 // One-shot guard: the decision is sent exactly once, whichever path fires
-// first (button click, auto-deny timeout, or window close).
+// first (button click, Escape, auto-deny timeout, or window close).
 let decisionSent = false;
 
-function sendDecision(approved) {
+function sendDecision (approved, trust = false) {
   if (decisionSent) return;
   decisionSent = true;
   chrome.runtime.sendMessage({
     type: 'APPROVE_SIGNING',
     requestId,
-    approved
+    approved,
+    trust: approved ? Boolean(trust) : false
   });
 }
 
@@ -40,44 +45,91 @@ function sendDecision(approved) {
 document.getElementById('origin').textContent = origin;
 document.getElementById('action').textContent = action;
 
-const previewEl = document.getElementById('preview');
+const summary = summarizePreview(preview);
 const previewWrap = document.getElementById('previewWrap');
-if (preview) {
-  try {
-    // Pretty-print JSON payloads for readability; fall back to raw text.
-    const parsed = JSON.parse(preview);
-    previewEl.textContent = JSON.stringify(parsed, null, 2);
-  } catch {
-    previewEl.textContent = preview;
+const summaryList = document.getElementById('summaryList');
+const previewEl = document.getElementById('preview');
+const rawDetails = document.getElementById('rawDetails');
+
+if (summary) {
+  previewWrap.hidden = false;
+  previewEl.textContent = summary.rawText;
+
+  if (summary.rows.length > 0) {
+    summaryList.hidden = false;
+    summaryList.replaceChildren();
+    for (const row of summary.rows) {
+      const wrap = document.createElement('div');
+      wrap.className = 'summary-row';
+      const dt = document.createElement('dt');
+      dt.textContent = row.label;
+      const dd = document.createElement('dd');
+      dd.textContent = row.value;
+      if (row.mono) dd.className = 'mono';
+      wrap.append(dt, dd);
+      summaryList.appendChild(wrap);
+    }
+  } else {
+    summaryList.hidden = true;
+    rawDetails.open = true;
   }
-} else {
-  previewWrap.style.display = 'none';
 }
 
-// ---- Buttons ----
+// ---- Trust checkbox & dynamic Approve label ----
 
-document.getElementById('approve').addEventListener('click', () => {
-  sendDecision(true);
+const trustCheckbox = document.getElementById('trustSite');
+const trustDesc = document.getElementById('trustDesc');
+const approveBtn = document.getElementById('approve');
+const denyBtn = document.getElementById('deny');
+
+function syncApproveLabel () {
+  const willTrust = trustCheckbox.checked;
+  approveBtn.textContent = willTrust ? 'Approve & trust' : 'Approve once';
+  trustDesc.textContent = willTrust
+    ? 'Future requests from this site will be signed automatically. You can revoke it anytime under Sites in Podkey.'
+    : 'Only this single request will be allowed. Podkey will ask again next time.';
+}
+
+trustCheckbox.addEventListener('change', syncApproveLabel);
+syncApproveLabel();
+
+// Brief anti-clickjacking grace period before Approve can be clicked.
+setTimeout(() => {
+  if (!decisionSent) approveBtn.disabled = false;
+}, APPROVE_GRACE_MS);
+
+// ---- Buttons & keyboard ----
+
+approveBtn.addEventListener('click', () => {
+  sendDecision(true, trustCheckbox.checked);
   window.close();
 });
 
-document.getElementById('deny').addEventListener('click', () => {
-  sendDecision(false);
+denyBtn.addEventListener('click', () => {
+  sendDecision(false, false);
   window.close();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    sendDecision(false, false);
+    window.close();
+  }
 });
 
 // Closing the popup without choosing is a denial.
 window.addEventListener('beforeunload', () => {
-  sendDecision(false);
+  sendDecision(false, false);
 });
 
-// ---- 60-second auto-deny countdown ----
+// ---- 60-second auto-deny countdown (lightweight 250ms tick) ----
 
 const countdownEl = document.getElementById('countdown');
 const barEl = document.getElementById('timeoutBar');
 const startedAt = Date.now();
 
-function tickCountdown() {
+function tickCountdown () {
   if (decisionSent) return;
 
   const elapsed = Date.now() - startedAt;
@@ -90,13 +142,12 @@ function tickCountdown() {
   barEl.classList.toggle('urgent', remainingSec <= 10);
 
   if (remainingMs <= 0) {
-    // Time is up: deny and close.
-    sendDecision(false);
+    sendDecision(false, false);
     window.close();
     return;
   }
 
-  requestAnimationFrame(tickCountdown);
+  setTimeout(tickCountdown, 250);
 }
 
-requestAnimationFrame(tickCountdown);
+tickCountdown();

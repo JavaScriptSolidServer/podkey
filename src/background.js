@@ -23,6 +23,7 @@ import {
 } from './storage.js';
 import { createVault, unlockVault, hasVault } from './vault.js';
 import { normalizeSecretKeyToHex } from './keyformat.js';
+import { buildEventPreviewPayload } from './event-preview.js';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 
@@ -44,17 +45,20 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
-// Pending signing approval promises: requestId -> resolve function
+// Pending signing approval entries: requestId -> { resolve, windowId }
 const pendingApprovals = new Map();
 
 // Handle messages from content scripts and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Handle signing approval responses from the approve popup
   if (message.type === 'APPROVE_SIGNING') {
-    const resolve = pendingApprovals.get(message.requestId);
-    if (resolve) {
+    const entry = pendingApprovals.get(message.requestId);
+    if (entry) {
       pendingApprovals.delete(message.requestId);
-      resolve(message.approved === true);
+      const approved = message.approved === true;
+      // Backward-compatible default: if trust is omitted, approving trusts the origin.
+      const trust = approved && message.trust !== false;
+      entry.resolve({ approved, trust });
     }
     return; // synchronous, no sendResponse needed
   }
@@ -207,8 +211,17 @@ const spends = createSpends({
   })
 });
 
-// Closing the spend window rejects the spend. (Guarded: the unit tests' chrome stub has no windows API.)
-chrome.windows?.onRemoved?.addListener((windowId) => spends.windowClosed(windowId));
+// Closing a spend or approval window rejects its pending request immediately.
+// (Guarded: some unit tests' chrome stubs have no windows.onRemoved API.)
+chrome.windows?.onRemoved?.addListener((windowId) => {
+  spends.windowClosed(windowId);
+  for (const [requestId, entry] of pendingApprovals) {
+    if (entry.windowId !== null && entry.windowId === windowId) {
+      pendingApprovals.delete(requestId);
+      entry.resolve({ approved: false, trust: false });
+    }
+  }
+});
 
 // The origin shown for a spend is the one Chrome reports for the sending
 // frame, not anything the page wrote into the message.
@@ -317,14 +330,16 @@ async function handleGetPublicKey (origin, _sender) {
 
   if (!trusted) {
     // Show permission prompt
-    const allowed = await showPermissionPrompt(origin, 'read your public key');
+    const { approved, trust } = await showPermissionPrompt(origin, 'read your public key');
 
-    if (!allowed) {
+    if (!approved) {
       throw new Error('User denied permission');
     }
 
-    // Trust this origin
-    await addTrustedOrigin(origin);
+    // Trust this origin unless the user chose "Approve once"
+    if (trust) {
+      await addTrustedOrigin(origin);
+    }
   }
 
   // Get and return public key (ensure it's a string)
@@ -358,21 +373,17 @@ async function handleSignEvent (event, origin, _sender) {
   let shouldSign = trusted;
 
   if (!shouldSign) {
-    // Show signing prompt with event preview
+    // Show signing prompt with structured event preview (kind, content, key tags)
     const actionLabel = isSolidAuth ? 'sign a Solid authentication event' : `sign an event (kind ${event.kind})`;
-    const previewData = JSON.stringify({
-      kind: event.kind,
-      content: (event.content || '').substring(0, 200),
-      tags: (event.tags || []).length
-    });
-    const allowed = await showPermissionPrompt(origin, actionLabel, previewData);
+    const previewData = buildEventPreviewPayload(event);
+    const { approved, trust } = await showPermissionPrompt(origin, actionLabel, previewData);
 
-    if (!allowed) {
+    if (!approved) {
       throw new Error('User denied signing');
     }
 
-    // Trust this origin if not already trusted
-    if (!trusted) {
+    // Trust this origin unless the user chose "Approve once"
+    if (!trusted && trust) {
       await addTrustedOrigin(origin);
     }
   }
@@ -409,11 +420,13 @@ async function resolveKeypairForEncryption (origin, action) {
 
   const trusted = await isTrustedOrigin(origin);
   if (!trusted) {
-    const allowed = await showPermissionPrompt(origin, action);
-    if (!allowed) {
+    const { approved, trust } = await showPermissionPrompt(origin, action);
+    if (!approved) {
       throw new Error('User denied permission');
     }
-    await addTrustedOrigin(origin);
+    if (trust) {
+      await addTrustedOrigin(origin);
+    }
   }
 
   const keypair = await getKeypair();
@@ -608,23 +621,23 @@ async function showPermissionPrompt (origin, action, eventPreview) {
   const requestId = crypto.randomUUID();
 
   return new Promise((resolve) => {
-    pendingApprovals.set(requestId, resolve);
-
     // Auto-deny after 60 seconds if no response
     const timeout = setTimeout(() => {
       if (pendingApprovals.has(requestId)) {
         pendingApprovals.delete(requestId);
         console.log(`[Podkey] Signing request ${requestId} timed out, auto-denying`);
-        resolve(false);
+        resolve({ approved: false, trust: false });
       }
     }, 60000);
 
-    // Clean up timeout when resolved normally
-    const originalResolve = resolve;
-    pendingApprovals.set(requestId, (approved) => {
-      clearTimeout(timeout);
-      originalResolve(approved);
-    });
+    const entry = {
+      windowId: null,
+      resolve: (decision) => {
+        clearTimeout(timeout);
+        resolve(decision);
+      }
+    };
+    pendingApprovals.set(requestId, entry);
 
     const params = new URLSearchParams({
       id: requestId,
@@ -633,13 +646,18 @@ async function showPermissionPrompt (origin, action, eventPreview) {
       preview: eventPreview || ''
     });
 
-    chrome.windows.create({
+    const created = chrome.windows.create({
       url: `popup/approve.html?${params.toString()}`,
       type: 'popup',
       width: 420,
-      height: 470, // room for the trust note without scrolling
+      height: 540,
       focused: true
     });
+    if (created && typeof created.then === 'function') {
+      created.then((win) => {
+        if (pendingApprovals.has(requestId)) entry.windowId = win?.id ?? null;
+      }).catch(() => {});
+    }
   });
 }
 
