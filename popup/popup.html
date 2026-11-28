@@ -187,6 +187,48 @@
       </div>
     </div>
 
+    <!-- Legacy plaintext key: offered export, then sealing under a passphrase -->
+    <div id="legacyScreen" class="screen" hidden>
+      <div class="header">
+        <div class="brand-mark danger-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+        </div>
+        <div>
+          <h2>Protect your existing key</h2>
+          <p class="subtitle">An older Podkey left it unencrypted</p>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="hint compact-hint">
+          <span>Your key is stored on this computer without a passphrase. Export a backup first if you want one, then seal the key under a passphrase. Podkey deletes the unencrypted copy once the sealed one has been checked.</span>
+        </div>
+        <button id="legacyExportBtn" class="btn btn-secondary" type="button">Export a backup first</button>
+      </div>
+
+      <form id="legacyForm" class="section" novalidate>
+        <label for="legacyPassphrase">New passphrase</label>
+        <div class="input-wrap">
+          <input id="legacyPassphrase" type="password" class="input" placeholder="At least 8 characters" autocomplete="new-password" aria-describedby="legacyError" />
+          <button type="button" class="input-toggle" data-toggle-for="legacyPassphrase" aria-label="Show passphrase" aria-pressed="false">Show</button>
+        </div>
+        <label for="legacyPassphraseConfirm" class="sr-only">Confirm passphrase</label>
+        <div class="input-wrap">
+          <input id="legacyPassphraseConfirm" type="password" class="input" placeholder="Confirm passphrase" autocomplete="new-password" aria-describedby="legacyError" />
+          <button type="button" class="input-toggle" data-toggle-for="legacyPassphraseConfirm" aria-label="Show confirmation passphrase" aria-pressed="false">Show</button>
+        </div>
+        <p id="legacyError" class="field-error" role="alert" hidden></p>
+        <button id="legacySealBtn" class="btn btn-primary" type="submit">Seal key with passphrase</button>
+      </form>
+
+      <div class="footer">
+        <button type="button" id="legacyForgetBtn" class="link-btn danger">Delete key &amp; start over</button>
+      </div>
+    </div>
+
     <!-- Import Screen -->
     <div id="importScreen" class="screen" hidden>
       <div class="header">
@@ -328,23 +370,34 @@
           <span>Anyone with this key can act as you everywhere you use this identity. Never share or paste it into an untrusted site.</span>
         </div>
 
-        <div class="export-controls">
-          <div class="format-tabs" role="group" aria-label="Export key format">
-            <button type="button" class="format-tab active" data-export-format="nsec" aria-pressed="true">nsec</button>
-            <button type="button" class="format-tab" data-export-format="hex" aria-pressed="false">hex</button>
+        <form id="exportGateForm" novalidate>
+          <label for="exportPassphrase" id="exportPassphraseLabel">Passphrase</label>
+          <div class="input-wrap" id="exportPassphraseWrap">
+            <input id="exportPassphrase" type="password" class="input" placeholder="Your passphrase" autocomplete="current-password" aria-describedby="exportError" />
+            <button type="button" class="input-toggle" data-toggle-for="exportPassphrase" aria-label="Show passphrase" aria-pressed="false">Show</button>
           </div>
-          <button type="button" id="exportRevealBtn" class="btn-small" aria-pressed="false">Reveal</button>
+          <button id="exportGateBtn" class="btn btn-primary" type="submit">Show backup key</button>
+        </form>
+
+        <div id="exportContent" hidden>
+          <div class="export-controls">
+            <div class="format-tabs" role="group" aria-label="Export key format">
+              <button type="button" class="format-tab active" data-export-format="nsec" aria-pressed="true">nsec</button>
+              <button type="button" class="format-tab" data-export-format="hex" aria-pressed="false">hex</button>
+            </div>
+            <button type="button" id="exportRevealBtn" class="btn-small" aria-pressed="false">Reveal</button>
+          </div>
+
+          <div class="identity-value secret-box" id="exportKeyValue" aria-live="off">••••••••••••••••••••••••••••••••</div>
+
+          <button id="exportCopyBtn" class="btn-copy" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span class="btn-copy-label">Copy nsec</span>
+          </button>
         </div>
-
-        <div class="identity-value secret-box" id="exportKeyValue" aria-live="off">••••••••••••••••••••••••••••••••</div>
-
-        <button id="exportCopyBtn" class="btn-copy" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-          </svg>
-          <span class="btn-copy-label">Copy nsec</span>
-        </button>
 
         <p id="exportError" class="field-error" role="alert" hidden></p>
 
@@ -433,7 +486,16 @@
           <span id="currentSiteOrigin" class="site-bar-origin"></span>
           <span id="currentSiteState" class="site-bar-state"></span>
         </div>
+        <button id="currentSiteTrustBtn" class="btn-small" type="button" hidden>Trust this site</button>
         <button id="currentSiteRevokeBtn" class="btn-remove" type="button" hidden>Revoke</button>
+        <div class="site-bar-row">
+          <label class="site-bar-off">
+            <input id="currentSiteOffToggle" type="checkbox" />
+            <span>Turn Podkey off on this site</span>
+          </label>
+          <span id="currentSiteReload" class="site-bar-note" role="status" hidden>Reload the tab to apply.</span>
+        </div>
+        <p id="currentSiteError" class="field-error" role="alert" hidden></p>
       </div>
 
       <!-- Segmented navigation -->

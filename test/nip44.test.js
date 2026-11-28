@@ -159,7 +159,7 @@ describe('NIP-44 (v2)', () => {
     it('rejects an unknown version byte', () => {
       const convKey = hexToBytes('00'.repeat(32));
       // version 0x01 (NIP-04-style marker is unsupported by NIP-44 v2)
-      const bogus = btoa(String.fromCharCode(1) + 'x'.repeat(96));
+      const bogus = btoa(String.fromCharCode(1) + 'x'.repeat(98));
       assert.throws(() => decrypt(bogus, convKey), /Unknown encryption version/);
     });
   });

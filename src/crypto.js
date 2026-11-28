@@ -154,18 +154,44 @@ export async function verifySignature (event) {
  * @returns {string} 64-char hex event ID
  */
 export function getEventHash (event) {
+  assertEventFields(event);
   // Serialize event according to NIP-01
   const serialized = JSON.stringify([
     0, // Reserved for future use
-    event.pubkey || '',
+    event.pubkey,
     event.created_at,
     event.kind,
-    event.tags || [],
-    event.content || ''
+    event.tags,
+    event.content
   ]);
 
   const hash = sha256(new TextEncoder().encode(serialized));
   return bytesToHex(hash);
+}
+
+/**
+ * Refuse any event whose fields are not already the NIP-01 types. JSON.stringify
+ * would otherwise coerce (a numeric string for kind, a missing content to ''),
+ * and the signed id would then disagree with the event the page holds.
+ * @param {object} event
+ * @throws {Error} naming the offending field
+ */
+function assertEventFields (event) {
+  if (!event || typeof event !== 'object') throw new Error('Invalid event: not an object');
+  if (typeof event.pubkey !== 'string' || !/^[0-9a-f]{64}$/.test(event.pubkey)) {
+    throw new Error('Invalid event: pubkey must be 64 lowercase hex characters');
+  }
+  if (!Number.isSafeInteger(event.created_at) || event.created_at < 0) {
+    throw new Error('Invalid event: created_at must be a non-negative integer');
+  }
+  if (!Number.isInteger(event.kind) || event.kind < 0 || event.kind > 65535) {
+    throw new Error('Invalid event: kind must be an integer from 0 to 65535');
+  }
+  if (!Array.isArray(event.tags) ||
+      !event.tags.every(tag => Array.isArray(tag) && tag.every(item => typeof item === 'string'))) {
+    throw new Error('Invalid event: tags must be an array of arrays of strings');
+  }
+  if (typeof event.content !== 'string') throw new Error('Invalid event: content must be a string');
 }
 
 /**

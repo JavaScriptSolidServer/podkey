@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { bech32 } from '@scure/base';
+import { hexToBytes } from '@noble/hashes/utils';
 import { hexToNsec, nsecToHex, normalizeSecretKeyToHex } from '../src/keyformat.js';
 
 // Canonical NIP-19 spec test vector.
@@ -78,4 +80,11 @@ test('hexToNpub encodes the NIP-19 test vector', async () => {
 test('hexToNpub refuses anything but 64 hex characters', async () => {
   const { hexToNpub } = await import('../src/keyformat.js');
   assert.throws(() => hexToNpub('xyz'), /Invalid key/);
+});
+
+test('an nsec with a valid checksum but non-zero padding bits is a neutral Invalid key', () => {
+  const words = bech32.toWords(hexToBytes('1f2e3d4c5b6a798800112233445566778899aabbccddeeff0011223344556677'));
+  words[words.length - 1] |= 1;
+  const tampered = bech32.encode('nsec', words);
+  assert.throws(() => nsecToHex(tampered), (err) => err.message === 'Invalid key');
 });

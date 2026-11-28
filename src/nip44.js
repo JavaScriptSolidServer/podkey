@@ -23,11 +23,19 @@ import { hmac } from '@noble/hashes/hmac';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex, hexToBytes, concatBytes, utf8ToBytes } from '@noble/hashes/utils';
 import { chacha20 } from '@noble/ciphers/chacha.js';
+import { equalBytes } from '@noble/ciphers/utils.js';
+import { base64 } from '@scure/base';
 
 const VERSION = 2;
 const SALT = utf8ToBytes('nip44-v2');
 const MIN_PLAINTEXT_SIZE = 1; // 1 byte (NIP-44 forbids empty plaintext)
 const MAX_PLAINTEXT_SIZE = 65535; // 64KB - 1
+// NIP-44 decode_payload bounds: 132 to 87472 base64 characters, 99 to 65603
+// decoded bytes (1 + 32 nonce + 2 + padded plaintext + 32 mac).
+const MIN_PAYLOAD_CHARS = 132;
+const MAX_PAYLOAD_CHARS = 87472;
+const MIN_PAYLOAD_BYTES = 99;
+const MAX_PAYLOAD_BYTES = 65603;
 
 /**
  * Compute the NIP-44 conversation key for a (private, public) pair.
@@ -56,7 +64,7 @@ export function getConversationKey (privateKeyHex, peerPublicKeyHex) {
  * @param {Uint8Array} nonce - 32-byte random nonce
  * @returns {{ chachaKey: Uint8Array, chachaNonce: Uint8Array, hmacKey: Uint8Array }}
  */
-function getMessageKeys (conversationKey, nonce) {
+export function getMessageKeys (conversationKey, nonce) {
   if (conversationKey.length !== 32) {
     throw new Error('Invalid conversation key length');
   }
@@ -78,7 +86,7 @@ function getMessageKeys (conversationKey, nonce) {
  * @param {number} len - unpadded plaintext length in bytes
  * @returns {number} padded length
  */
-function calcPaddedLen (len) {
+export function calcPaddedLen (len) {
   if (!Number.isInteger(len) || len < 1) {
     throw new Error('Expected positive integer length');
   }
@@ -146,19 +154,6 @@ function hmacAad (key, ciphertext, aad) {
 }
 
 /**
- * Constant-time comparison of two byte arrays.
- * @param {Uint8Array} a
- * @param {Uint8Array} b
- * @returns {boolean}
- */
-function equalBytes (a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-/**
  * Encrypt plaintext with NIP-44 v2.
  * @param {string} plaintext - message to encrypt
  * @param {Uint8Array} conversationKey - 32-byte conversation key
@@ -172,7 +167,7 @@ export function encrypt (plaintext, conversationKey, nonce = randomBytes(32)) {
   const mac = hmacAad(hmacKey, ciphertext, nonce);
 
   const payload = concatBytes(new Uint8Array([VERSION]), nonce, ciphertext, mac);
-  return base64Encode(payload);
+  return base64.encode(payload);
 }
 
 /**
@@ -189,16 +184,23 @@ export function decrypt (payload, conversationKey) {
   if (payload[0] === '#') {
     throw new Error('Unsupported encryption version');
   }
+  // Bound the input before decoding so an oversized string costs nothing.
+  if (payload.length < MIN_PAYLOAD_CHARS || payload.length > MAX_PAYLOAD_CHARS) {
+    throw new Error('Invalid payload length');
+  }
 
-  const data = base64Decode(payload);
+  let data;
+  try {
+    data = base64.decode(payload);
+  } catch {
+    throw new Error('Invalid payload');
+  }
+  if (data.length < MIN_PAYLOAD_BYTES || data.length > MAX_PAYLOAD_BYTES) {
+    throw new Error('Invalid payload length');
+  }
   const version = data[0];
   if (version !== VERSION) {
     throw new Error(`Unknown encryption version: ${version}`);
-  }
-
-  // version(1) ‖ nonce(32) ‖ ciphertext(>=32) ‖ mac(32)
-  if (data.length < 1 + 32 + 32 + 32) {
-    throw new Error('Invalid payload length');
   }
 
   const nonce = data.subarray(1, 33);
@@ -254,19 +256,6 @@ function validateHexKey (key, kind) {
   if (typeof key !== 'string' || !/^[0-9a-fA-F]{64}$/.test(key)) {
     throw new Error(`Invalid ${kind} key: must be 64-char hex`);
   }
-}
-
-function base64Encode (bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
-}
-
-function base64Decode (str) {
-  const binary = atob(str);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
 }
 
 // Re-export hashing helpers used by callers/tests for convenience.

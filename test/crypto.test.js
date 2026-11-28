@@ -176,3 +176,36 @@ describe('Crypto Functions', () => {
     });
   });
 });
+
+describe('event field types are never coerced', () => {
+  const base = { pubkey: 'a'.repeat(64), created_at: 1700000000, kind: 1, tags: [['t', 'x']], content: 'hi' };
+  const bad = {
+    'string kind': { kind: '1' },
+    'fractional kind': { kind: 1.5 },
+    'kind out of range': { kind: 65536 },
+    'string created_at': { created_at: '1700000000' },
+    'negative created_at': { created_at: -1 },
+    'missing content': { content: undefined },
+    'numeric content': { content: 5 },
+    'missing tags': { tags: undefined },
+    'tag that is not an array': { tags: ['t'] },
+    'non-string tag item': { tags: [['t', 1]] },
+    'uppercase pubkey': { pubkey: 'A'.repeat(64) },
+    'short pubkey': { pubkey: 'a'.repeat(63) }
+  };
+  for (const [name, patch] of Object.entries(bad)) {
+    it(`getEventHash throws on ${name}`, () => {
+      assert.throws(() => getEventHash({ ...base, ...patch }), /Invalid event/);
+    });
+  }
+
+  it('signEvent throws instead of signing a coerced id', async () => {
+    const { privateKey } = await generateKeypair();
+    await assert.rejects(signEvent({ kind: '1', created_at: 1, tags: [], content: '' }, privateKey), /Invalid event/);
+    await assert.rejects(signEvent({ kind: 1, created_at: 1, tags: [] }, privateKey), /Invalid event/);
+  });
+
+  it('well-formed events still hash', () => {
+    assert.match(getEventHash(base), /^[0-9a-f]{64}$/);
+  });
+});

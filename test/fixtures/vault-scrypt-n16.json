@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kdf": "scrypt",
+  "N": 65536,
+  "r": 8,
+  "p": 1,
+  "salt": "a1504adbecbb521cbca1fa9d1a617dd3",
+  "iv": "991c0678002a305523137646",
+  "ct": "ff7f354e7f2dac545371d01aab29ab8026eb5d8cccd3c4b58fbb58515f1460fdb5f806586c0a3e3eae996f2084cef791"
+}
