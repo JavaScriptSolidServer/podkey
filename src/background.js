@@ -615,6 +615,17 @@ async function ensureUnlocked () {
   throw new Error('No key in Podkey. Open the extension to generate or import a key first.');
 }
 
+// An untrusted page that was just approved is still untrusted: if Podkey then
+// cannot unlock, it hears one text whether the key is locked or missing.
+async function ensureUnlockedFor (wasTrusted) {
+  try {
+    await ensureUnlocked();
+  } catch (error) {
+    if (wasTrusted) throw error;
+    throw new Error('Podkey could not use your key. Open Podkey to unlock it or set one up, then try again.');
+  }
+}
+
 /**
  * Best-effort: surface the popup so the user can unlock. Never throws — the
  * caller still rejects with the "locked" message if the window cannot open.
@@ -640,14 +651,15 @@ async function handleGetPublicKey (origin, _sender) {
   return runExclusive(origin, async () => {
     // The person is asked before anything else: an untrusted page learns nothing
     // about the lock state from how it is answered, and cannot open unlock windows.
-    if (!(await isTrustedOrigin(origin))) {
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
       const { approved, trust } = await askConsent(origin, 'read your public key');
       if (!approved) throw new Error('User denied permission');
       // Trust this origin unless the user chose "Approve once"
       if (trust) await addTrustedOrigin(origin);
     }
     // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
-    await ensureUnlocked();
+    await ensureUnlockedFor(wasTrusted);
 
     const keypair = await useKeypair();
     if (!keypair || !keypair.publicKey || typeof keypair.publicKey !== 'string') {
@@ -685,7 +697,8 @@ async function handleSignEvent (event, origin, _sender) {
     // more sensitive than signing, and is silent for trusted origins). An
     // untrusted origin always prompts, and approving it establishes revocable
     // trust. isSolidAuth only tunes the wording of the first-contact prompt.
-    if (!(await isTrustedOrigin(origin))) {
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
       const isSolidAuth = unsigned.kind === 27235;
       const actionLabel = isSolidAuth ? 'sign a Solid authentication event' : `sign an event (kind ${unsigned.kind})`;
       const previewData = buildEventPreviewPayload(unsigned);
@@ -694,7 +707,7 @@ async function handleSignEvent (event, origin, _sender) {
       // Trust this origin unless the user chose "Approve once"
       if (trust) await addTrustedOrigin(origin);
     }
-    await ensureUnlocked();
+    await ensureUnlockedFor(wasTrusted);
 
     // The key is read only now, so locking while the prompt was open stopped this.
     const keypair = await useKeypair();
@@ -719,7 +732,8 @@ async function handleSignEvent (event, origin, _sender) {
  */
 async function resolveKeypairForEncryption (origin, action) {
   return runExclusive(origin, async () => {
-    if (!(await isTrustedOrigin(origin))) {
+    const wasTrusted = await isTrustedOrigin(origin);
+    if (!wasTrusted) {
       const { approved, trust } = await askConsent(origin, action);
       if (!approved) {
         throw new Error('User denied permission');
@@ -729,7 +743,7 @@ async function resolveKeypairForEncryption (origin, action) {
       }
     }
     // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
-    await ensureUnlocked();
+    await ensureUnlockedFor(wasTrusted);
 
     const keypair = await useKeypair();
     if (!keypair || typeof keypair.privateKey !== 'string') {
@@ -1066,6 +1080,12 @@ function askToAuthenticate (caller) {
   }).catch(() => {});
 }
 
+async function hasKeySetUp () {
+  if (await hasKeypair()) return true;
+  const { podkey_passkey: passkey } = await chrome.storage.local.get(['podkey_passkey']);
+  return (await hasVault()) || Boolean(passkey);
+}
+
 /**
  * A page tells Podkey, fire and forget, which server it is about to call. An
  * untrusted page can start the sign-in prompt only for a well-known Solid host:
@@ -1079,7 +1099,8 @@ async function handleNip98Notice (caller, targetOrigin) {
   try { target = new URL(targetOrigin); } catch { return; }
   if (!/^https?:$/.test(target.protocol) || !isLikelySolidServer(target.origin)) return;
 
-  const [hasKey, autoSign, trusted] = await Promise.all([hasKeypair(), getAutoSign(), getTrustedOrigins()]);
+  // "A key is set up", not "unlocked": whether the window opens must not tell the page the lock state.
+  const [hasKey, autoSign, trusted] = await Promise.all([hasKeySetUp(), getAutoSign(), getTrustedOrigins()]);
   if (!hasKey || !autoSign || Object.hasOwn(trusted, caller)) return;
   askToAuthenticate(caller);
 }

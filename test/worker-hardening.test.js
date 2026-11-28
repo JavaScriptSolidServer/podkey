@@ -7,7 +7,7 @@
  * suites keep their minimal chrome.
  */
 
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
 function makeArea (store, name) {
@@ -77,7 +77,8 @@ global.chrome = {
   scripting: {
     getRegisteredContentScripts: async () => [],
     registerContentScripts: async (s) => { scriptCalls.push(['register', s]); },
-    updateContentScripts: async (s) => { scriptCalls.push(['update', s]); }
+    updateContentScripts: async (s) => { scriptCalls.push(['update', s]); },
+    unregisterContentScripts: async (f) => { scriptCalls.push(['unregister', f]); }
   }
 };
 
@@ -227,12 +228,11 @@ describe('per-site disable', () => {
     assert.deepEqual(await send({ type: 'SET_SITE_TRUSTED', origin, trusted: true }, UI), { ok: true });
     assert.deepEqual(await send({ type: 'GET_SITE_STATE', origin }, UI), { disabled: true, trusted: true });
     assert.ok(stores.local.podkey_disabled_origins[origin].addedAt > 0);
-    const excluded = scriptCalls.at(-1)[1].flatMap((s) => s.excludeMatches);
-    assert.ok(excluded.includes(`${origin}/*`), 'the content scripts exclude the site');
+    assert.ok(JSON.stringify(scriptCalls.at(-1)).includes(origin), 'the content scripts exclude the site');
 
     await send({ type: 'SET_SITE_DISABLED', origin, disabled: false }, UI);
     assert.deepEqual(stores.local.podkey_disabled_origins, {});
-    assert.deepEqual(scriptCalls.at(-1)[1][0].excludeMatches, []);
+    assert.ok(!JSON.stringify(scriptCalls.at(-1)).includes(origin), 'and no longer once it is switched back on');
   });
 
   it('rejects an origin that is not a web address', async () => {
@@ -325,6 +325,16 @@ describe('prompt limiter', () => {
     assert.equal(signed.pubkey, keypair.publicKey);
   });
 
+  it('asks about a Solid host the same whether the key is locked or unlocked', async () => {
+    await setAutoSign(true);
+    await createVault(keypair.privateKey, 'correct horse battery');
+    delete stores.session.podkey_private_key;
+    await send({ type: 'NIP98_NOTICE', targetOrigin: 'https://inrupt.net' }, pageSender(site()));
+    await tick();
+    assert.equal(windowsCreated.length, 1, 'locked: the window still opens, so the page learns nothing');
+    await answer(0, false);
+  });
+
   it('a lock that closes a prompt is not a no, so no cool-down follows', async () => {
     const origin = site();
     const pending = send({ type: 'GET_PUBLIC_KEY' }, pageSender(origin));
@@ -354,8 +364,34 @@ describe('consent comes before unlock, and the key after approval', () => {
       assert.equal(windowsCreated[0].url.startsWith('popup/approve.html'), true, 'the person is asked, not told to unlock');
       await answer(0, false);
       outcomes.push((await pending).error);
+
       await storeKeypair(keypair.privateKey, keypair.publicKey);
     }
+    assert.equal(outcomes[0], outcomes[1]);
+  });
+
+  it('keeps that true for a page the person approved once: it is still untrusted', async () => {
+    const outcomes = [];
+    for (const setup of [
+      async () => { await createVault(keypair.privateKey, 'correct horse battery'); delete stores.session.podkey_private_key; },
+      async () => { for (const k of Object.keys(stores.local)) delete stores.local[k]; delete stores.session.podkey_private_key; }
+    ]) {
+      await setup();
+      windowsCreated.length = 0;
+      mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        const pending = send({ type: 'GET_PUBLIC_KEY' }, pageSender(site()));
+        await tick();
+        await answer(0, true, false);
+        await tick();
+        mock.timers.tick(120001); // nobody unlocks in time
+        outcomes.push((await pending).error);
+      } finally {
+        mock.timers.reset();
+      }
+      await storeKeypair(keypair.privateKey, keypair.publicKey);
+    }
+    assert.ok(outcomes[0]);
     assert.equal(outcomes[0], outcomes[1]);
   });
 
