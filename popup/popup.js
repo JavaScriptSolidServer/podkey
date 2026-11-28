@@ -14,6 +14,12 @@ import {
 } from '../src/passkey.js';
 import { hexToNsec } from '../src/keyformat.js';
 import * as sidestrSettings from '../src/sidestr/settings.js';
+import {
+  evaluatePassphrasePair,
+  evaluatePrivateKeyInput,
+  extractWebOrigin,
+  formatIdentity
+} from './popup-helpers.js';
 
 // Set DEBUG=true to log identity material (public key / DID) for local
 // debugging. Off by default so the popup never prints the user's pubkey.
@@ -21,17 +27,31 @@ const DEBUG = false;
 
 // UI State
 let currentScreen = 'setup';
+let currentStatus = null;
+let selectedIdentityFormat = 'npub';
+let activeMainTab = 'identity';
+let resetReturnScreen = 'main';
+let activeTabOrigin = null;
+
+// Export screen state (cleared immediately on exit)
+let exportKeyHex = null;
+let exportFormat = 'nsec';
+let exportRevealed = false;
 
 // A derived identity waiting on the backup acknowledgment. Nothing is
 // persisted until the user confirms the backup, so abandoning this screen
 // (cancel or closing the window) leaves no partial state anywhere.
 let pendingDerivedIdentity = null;
 
+const MAIN_TABS = [
+  { id: 'identity', tab: 'tabIdentity', panel: 'panelIdentity' },
+  { id: 'sites', tab: 'tabSites', panel: 'panelSites' },
+  { id: 'settings', tab: 'tabSettings', panel: 'panelSettings' }
+];
+
 /**
  * Show the version quietly at the foot of every screen: the manifest's version,
- * plus the commit CI built it from when the package carries build.json (a
- * source build has none and shows the version alone). Every CI build of main
- * shares a version, so the commit is what tells two downloads apart.
+ * plus the commit CI built it from when the package carries build.json.
  */
 async function showVersion () {
   const el = document.getElementById('version');
@@ -54,15 +74,13 @@ async function showVersion () {
 // Initialize
 document.addEventListener('DOMContentLoaded', async () => {
   showVersion();
+  if (await inOwnWindow()) document.body.classList.add('own-window');
   await checkKeypairStatus();
   setupEventListeners();
 
   // When relaunched as a dedicated passkey window (?flow=…), start the
-  // requested ceremony — see runPasskeyFlow — but only once this window has
-  // focus. WebAuthn refuses a ceremony from an unfocused document with the
-  // same NotAllowedError as a cancel, and a window created with focused:true
-  // is often not focused yet when DOMContentLoaded fires: that race was the
-  // "passkey prompt fails straight away" snag with security keys.
+  // requested ceremony only once this window has focus (WebAuthn refuses an
+  // unfocused document with the same NotAllowedError as a cancel).
   const handler = FLOW_HANDLERS[new URLSearchParams(location.search).get('flow')];
   if (handler) {
     showFlowStatus('Getting your passkey ready…');
@@ -78,33 +96,49 @@ const FLOW_HANDLERS = {
 };
 
 /** Resolve once this document has focus (at once if it already has). */
-function whenFocused() {
+function whenFocused () {
   if (document.hasFocus()) return Promise.resolve();
   return new Promise(resolve => window.addEventListener('focus', () => resolve(), { once: true }));
 }
 
 /**
- * The passkey status line at the top of the window: what to do with the
- * authenticator now, or what went wrong with a way to try again. Replaces
- * alert() for ceremonies, which stacked a modal on top of the browser's own
- * passkey dialog and left a dead window behind after a failure.
+ * Inline status banner at the top of the window for passkey ceremonies,
+ * confirmations, and recoverable errors.
  */
-function showFlowStatus(text, { error = false, retry = null } = {}) {
+function showFlowStatus (text, { error = false, retry = null, dismissible = false } = {}) {
   const box = document.getElementById('flowStatus');
   document.getElementById('flowStatusText').textContent = text;
   box.classList.toggle('error', error);
   box.hidden = false;
+  const dismissBtn = document.getElementById('flowDismissBtn');
+  dismissBtn.hidden = !dismissible;
   const btn = document.getElementById('flowRetryBtn');
   btn.hidden = !retry;
   btn.onclick = retry ? () => { btn.hidden = true; retry(); } : null;
 }
 
-function hideFlowStatus() {
+function hideFlowStatus () {
   document.getElementById('flowStatus').hidden = true;
 }
 
+function setFieldError (errorId, message, inputIds = []) {
+  const el = document.getElementById(errorId);
+  if (!el) return;
+  if (message) {
+    el.textContent = message;
+    el.hidden = false;
+  } else {
+    el.textContent = '';
+    el.hidden = true;
+  }
+  for (const id of inputIds) {
+    const input = document.getElementById(id);
+    if (input) input.setAttribute('aria-invalid', message ? 'true' : 'false');
+  }
+}
+
 /** Whether this page runs in one of Podkey's own popup windows, not the toolbar popup. */
-async function inOwnWindow() {
+async function inOwnWindow () {
   try {
     return (await chrome.windows.getCurrent()).type === 'popup';
   } catch {
@@ -113,23 +147,17 @@ async function inOwnWindow() {
 }
 
 /**
- * A window Podkey opened only so the person could unlock (the background's
- * unlock prompt, or a passkey relaunch) has done its job once the key is
- * unlocked: close it and hand focus back to the site that asked.
+ * A window Podkey opened only so the person could unlock closes itself once
+ * unlocked, handing focus back to the site that asked.
  */
-async function closeIfUnlockWindow() {
+async function closeIfUnlockWindow () {
   if (await inOwnWindow()) setTimeout(() => window.close(), 700);
 }
 
 /**
- * Run a WebAuthn ceremony in a context that survives losing focus. The
- * toolbar action popup is destroyed on blur — and the platform authenticator
- * UI takes focus — so a ceremony started there can be killed mid-flight.
- * A chrome.windows.create popup (like the background's unlock window) is not,
- * so when invoked from the action popup we relaunch this page into one and
- * let ?flow= restart the ceremony there.
+ * Run a WebAuthn ceremony in a context that survives losing focus.
  */
-async function runPasskeyFlow(flow, handler) {
+async function runPasskeyFlow (flow, handler) {
   if (await inOwnWindow()) {
     await handler();
     return;
@@ -145,20 +173,18 @@ async function runPasskeyFlow(flow, handler) {
 }
 
 /**
- * Check if keypair exists and show appropriate screen
+ * Check if keypair exists and show appropriate screen.
  */
-async function checkKeypairStatus() {
+async function checkKeypairStatus () {
   try {
     const response = await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' });
     if (DEBUG) console.log('[Podkey Popup] Keypair status response:', response);
 
-    // Three states: 'unlocked' -> main, 'locked' -> unlock, 'none' -> setup.
-    // (`state` falls back to exists for forward/back compatibility.)
     const state = response.state || (response.exists ? 'unlocked' : 'none');
     if (state === 'unlocked') {
-      showMainScreen(response);
+      await showMainScreen(response);
     } else if (state === 'locked') {
-      showUnlockScreen(response);
+      await showUnlockScreen(response);
     } else {
       showSetupScreen();
     }
@@ -168,143 +194,439 @@ async function checkKeypairStatus() {
   }
 }
 
-/**
- * Show setup screen
- */
-function showSetupScreen() {
+function hideAllScreens () {
+  clearExportState();
+  document.querySelectorAll('.screen').forEach(screen => {
+    screen.hidden = true;
+  });
+}
+
+function resetPasswordToggle (inputId) {
+  const input = document.getElementById(inputId);
+  if (input) {
+    input.type = 'password';
+    input.setAttribute('aria-invalid', 'false');
+  }
+  const btn = document.querySelector(`.input-toggle[data-toggle-for="${inputId}"]`);
+  if (btn) {
+    btn.textContent = 'Show';
+    btn.setAttribute('aria-pressed', 'false');
+  }
+}
+
+function showSetupScreen () {
   hideAllScreens();
-  document.getElementById('setupScreen').style.display = 'block';
+  currentStatus = null;
+  document.getElementById('setupScreen').hidden = false;
   currentScreen = 'setup';
 }
 
-async function getPasskeyConfig() {
+function showPasskeyConfirmScreen () {
+  hideAllScreens();
+  hideFlowStatus();
+  document.getElementById('passkeyConfirmScreen').hidden = false;
+  currentScreen = 'passkeyConfirm';
+}
+
+async function getPasskeyConfig () {
   const { [PASSKEY_CONFIG_KEY]: config } = await chrome.storage.local.get([PASSKEY_CONFIG_KEY]);
   return config || null;
 }
 
-/**
- * Show generate screen (set an encryption passphrase for a new key)
- */
-function showGenerateScreen() {
+function updateGenerateChecklist () {
+  const pass = document.getElementById('generatePassphrase').value;
+  const confirm = document.getElementById('generatePassphraseConfirm').value;
+  const { lengthOk, matchOk } = evaluatePassphrasePair(pass, confirm);
+  document.getElementById('genCheckLen').classList.toggle('ok', lengthOk);
+  document.getElementById('genCheckMatch').classList.toggle('ok', matchOk);
+  setFieldError('generateError', null, ['generatePassphrase', 'generatePassphraseConfirm']);
+}
+
+function updateImportChecklist () {
+  const key = document.getElementById('privateKeyInput').value;
+  const pass = document.getElementById('importPassphrase').value;
+  const confirm = document.getElementById('importPassphraseConfirm').value;
+  const keyCheck = evaluatePrivateKeyInput(key);
+  const { lengthOk, matchOk } = evaluatePassphrasePair(pass, confirm);
+  document.getElementById('impCheckKey').classList.toggle('ok', keyCheck.valid);
+  document.getElementById('impCheckLen').classList.toggle('ok', lengthOk);
+  document.getElementById('impCheckMatch').classList.toggle('ok', matchOk);
+  setFieldError('importError', null, ['privateKeyInput', 'importPassphrase', 'importPassphraseConfirm']);
+}
+
+function showGenerateScreen () {
   hideAllScreens();
+  hideFlowStatus();
   document.getElementById('generatePassphrase').value = '';
   document.getElementById('generatePassphraseConfirm').value = '';
-  document.getElementById('generateScreen').style.display = 'block';
+  resetPasswordToggle('generatePassphrase');
+  resetPasswordToggle('generatePassphraseConfirm');
+  updateGenerateChecklist();
+  document.getElementById('generateScreen').hidden = false;
   currentScreen = 'generate';
   document.getElementById('generatePassphrase').focus();
 }
 
-/**
- * Show unlock screen (encrypted vault present but locked)
- */
-function showUnlockScreen(status) {
+async function showUnlockScreen (status) {
   hideAllScreens();
+  currentStatus = status || null;
   const pk = status && status.publicKey;
   document.getElementById('unlockIdentity').textContent = pk
     ? `Unlock ${pk.slice(0, 8)}…${pk.slice(-4)}`
     : 'Enter your passphrase to unlock your key';
   document.getElementById('unlockPassphrase').value = '';
-  document.getElementById('unlockScreen').style.display = 'block';
+  resetPasswordToggle('unlockPassphrase');
+  setFieldError('unlockError', null, ['unlockPassphrase']);
+
+  // Await passkey config BEFORE showing the screen so derived-passkey users
+  // never see a flash of the passphrase form.
+  const config = await getPasskeyConfig();
+  const hasPasskey = !!config;
+  const isDerived = config?.mode === 'derived';
+  document.getElementById('passkeyUnlockBtn').hidden = !hasPasskey;
+  document.getElementById('unlockDivider').hidden = !hasPasskey || isDerived;
+  document.getElementById('unlockPassphraseLabel').hidden = isDerived;
+  document.getElementById('unlockPassphraseWrap').hidden = isDerived;
+  document.getElementById('unlockBtn').hidden = isDerived;
+
+  document.getElementById('unlockScreen').hidden = false;
   currentScreen = 'unlock';
-  getPasskeyConfig().then(config => {
-    const passkeyBtn = document.getElementById('passkeyUnlockBtn');
-    const hasPasskey = !!config;
-    passkeyBtn.hidden = !hasPasskey;
-    document.getElementById('unlockDivider').hidden = !hasPasskey || config.mode === 'derived';
-    document.querySelector('label[for="unlockPassphrase"]').hidden = config?.mode === 'derived';
-    document.getElementById('unlockPassphrase').hidden = config?.mode === 'derived';
-    document.getElementById('unlockBtn').hidden = config?.mode === 'derived';
-    if (!hasPasskey) document.getElementById('unlockPassphrase').focus();
+  if (!hasPasskey) {
+    document.getElementById('unlockPassphrase').focus();
+  } else {
+    document.getElementById('passkeyUnlockBtn').focus();
+  }
+}
+
+function clearImportInputs () {
+  document.getElementById('privateKeyInput').value = '';
+  document.getElementById('importPassphrase').value = '';
+  document.getElementById('importPassphraseConfirm').value = '';
+  resetPasswordToggle('privateKeyInput');
+  resetPasswordToggle('importPassphrase');
+  resetPasswordToggle('importPassphraseConfirm');
+  updateImportChecklist();
+}
+
+function showImportScreen () {
+  hideAllScreens();
+  hideFlowStatus();
+  clearImportInputs();
+  document.getElementById('importScreen').hidden = false;
+  currentScreen = 'import';
+  document.getElementById('privateKeyInput').focus();
+}
+
+function renderIdentityField () {
+  if (!currentStatus?.publicKey) return;
+  const { value, copyLabel } = formatIdentity(currentStatus.publicKey, selectedIdentityFormat);
+  document.getElementById('identityValue').textContent = value;
+  const copyBtn = document.getElementById('copyBtn');
+  copyBtn.classList.remove('copied');
+  copyBtn.querySelector('.btn-copy-label').textContent = copyLabel;
+  document.querySelectorAll('[data-id-format]').forEach(btn => {
+    const active = btn.dataset.idFormat === selectedIdentityFormat;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 }
 
-/**
- * Show import screen
- */
-function showImportScreen() {
-  hideAllScreens();
-  document.getElementById('importScreen').style.display = 'block';
-  currentScreen = 'import';
+function switchMainTab (tabId) {
+  activeMainTab = tabId;
+  for (const entry of MAIN_TABS) {
+    const active = entry.id === tabId;
+    const tabEl = document.getElementById(entry.tab);
+    const panelEl = document.getElementById(entry.panel);
+    tabEl.classList.toggle('active', active);
+    tabEl.setAttribute('aria-selected', String(active));
+    panelEl.hidden = !active;
+  }
+  if (tabId !== 'sites') {
+    document.getElementById('clearAllConfirm').hidden = true;
+  }
 }
 
-/**
- * Show main screen
- */
-async function showMainScreen(status) {
-  hideAllScreens();
-  document.getElementById('mainScreen').style.display = 'block';
-  currentScreen = 'main';
+async function refreshCurrentSiteBar () {
+  const bar = document.getElementById('currentSiteBar');
+  if (!chrome.tabs?.query || (await inOwnWindow())) {
+    bar.hidden = true;
+    activeTabOrigin = null;
+    return;
+  }
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const origin = extractWebOrigin(tabs?.[0]?.url);
+    if (!origin) {
+      bar.hidden = true;
+      activeTabOrigin = null;
+      return;
+    }
+    activeTabOrigin = origin;
+    const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
+    const isTrusted = trusted[origin] !== undefined;
+    document.getElementById('currentSiteOrigin').textContent = new URL(origin).host;
+    document.getElementById('currentSiteOrigin').title = origin;
+    const dot = document.getElementById('currentSiteDot');
+    const state = document.getElementById('currentSiteState');
+    dot.classList.toggle('trusted', isTrusted);
+    state.classList.toggle('trusted', isTrusted);
+    state.textContent = isTrusted ? 'Trusted' : 'Not trusted';
+    document.getElementById('currentSiteRevokeBtn').hidden = !isTrusted;
+    bar.hidden = false;
+  } catch {
+    bar.hidden = true;
+    activeTabOrigin = null;
+  }
+}
 
-  // Display identity
-  document.getElementById('publicKey').textContent = status.publicKey;
-  document.getElementById('did').textContent = status.did;
-
-  // Load trusted sites
-  await loadTrustedSites();
-
-  // Load auto-sign setting (defaults OFF — must match storage.getAutoSign,
-  // which keeps silent trusted-origin Solid / NIP-98 signing strictly opt-in).
-  const { podkey_auto_sign: autoSign = false } = await chrome.storage.local.get(['podkey_auto_sign']);
-  document.getElementById('autoSignToggle').checked = autoSign;
-
-  await loadSidestrSettings();
-
+async function refreshPasskeySetting () {
   const config = await getPasskeyConfig();
+  const isDerived = config?.mode === 'derived';
   const passkeyBtn = document.getElementById('enablePasskeyBtn');
-  passkeyBtn.hidden = config?.mode === 'derived';
+  const removeBtn = document.getElementById('removePasskeyBtn');
+  passkeyBtn.hidden = isDerived;
   passkeyBtn.textContent = config ? 'Replace' : 'Set up';
-  document.getElementById('passkeySettingDesc').textContent = config?.mode === 'derived'
+  removeBtn.hidden = !config || isDerived;
+  document.getElementById('passkeySettingDesc').textContent = isDerived
     ? 'This identity is derived from your passkey.'
     : config
       ? 'Enabled. Your passphrase remains available for recovery.'
       : 'Use biometrics or a security key instead of typing your passphrase.';
 }
 
-/**
- * Hide all screens
- */
-function hideAllScreens() {
-  document.querySelectorAll('.screen').forEach(screen => {
-    screen.style.display = 'none';
+async function showMainScreen (status) {
+  hideAllScreens();
+  currentStatus = status;
+  document.getElementById('mainScreen').hidden = false;
+  currentScreen = 'main';
+
+  renderIdentityField();
+  setFieldError('copyError', null);
+  switchMainTab(activeMainTab);
+
+  await Promise.all([
+    loadTrustedSites(),
+    loadSidestrSettings(),
+    refreshPasskeySetting(),
+    refreshCurrentSiteBar(),
+    chrome.storage.local.get(['podkey_auto_sign']).then(({ podkey_auto_sign: autoSign = false }) => {
+      document.getElementById('autoSignToggle').checked = autoSign;
+    })
+  ]);
+}
+
+function clearExportState () {
+  exportKeyHex = null;
+  exportRevealed = false;
+  const valEl = document.getElementById('exportKeyValue');
+  if (valEl) valEl.textContent = '••••••••••••••••••••••••••••••••';
+}
+
+function renderExportValue () {
+  const valEl = document.getElementById('exportKeyValue');
+  const revealBtn = document.getElementById('exportRevealBtn');
+  const copyBtn = document.getElementById('exportCopyBtn');
+  const copyLabel = copyBtn.querySelector('.btn-copy-label');
+
+  document.querySelectorAll('[data-export-format]').forEach(btn => {
+    const active = btn.dataset.exportFormat === exportFormat;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
+
+  revealBtn.textContent = exportRevealed ? 'Hide' : 'Reveal';
+  revealBtn.setAttribute('aria-pressed', String(exportRevealed));
+  copyBtn.classList.remove('copied');
+  copyLabel.textContent = exportFormat === 'nsec' ? 'Copy nsec' : 'Copy hex key';
+
+  if (!exportKeyHex) {
+    valEl.textContent = '••••••••••••••••••••••••••••••••';
+    return;
+  }
+  const formatted = exportFormat === 'nsec' ? hexToNsec(exportKeyHex) : exportKeyHex;
+  valEl.textContent = exportRevealed ? formatted : '••••••••••••••••••••••••••••••••';
+}
+
+async function showExportScreen () {
+  setFieldError('exportError', null);
+  let { podkey_private_key: privateKey } = await chrome.storage.session.get(['podkey_private_key']);
+  if (!privateKey) {
+    ({ podkey_private_key: privateKey } = await chrome.storage.local.get(['podkey_private_key']));
+  }
+  if (!privateKey) {
+    showFlowStatus('Podkey is locked. Unlock your key first to export a backup.', { error: true, dismissible: true });
+    return;
+  }
+  hideAllScreens();
+  hideFlowStatus();
+  exportKeyHex = privateKey;
+  exportFormat = 'nsec';
+  exportRevealed = false;
+  renderExportValue();
+  document.getElementById('exportScreen').hidden = false;
+  currentScreen = 'export';
+}
+
+function showResetScreen (returnTo) {
+  hideAllScreens();
+  hideFlowStatus();
+  resetReturnScreen = returnTo;
+  document.getElementById('resetExportFirstBtn').hidden = returnTo !== 'main';
+  document.getElementById('resetClearSitesCheck').checked = true;
+  document.getElementById('resetAckCheck').checked = false;
+  document.getElementById('resetConfirmBtn').disabled = true;
+  document.getElementById('resetScreen').hidden = false;
+  currentScreen = 'reset';
 }
 
 /**
  * Setup event listeners
  */
-function setupEventListeners() {
+function setupEventListeners () {
+  // Dismissible status banner
+  document.getElementById('flowDismissBtn').addEventListener('click', hideFlowStatus);
+
+  // Show/hide password toggles (shared across generate, import, unlock)
+  document.querySelectorAll('.input-toggle').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = document.getElementById(btn.dataset.toggleFor);
+      if (!target) return;
+      const showing = target.type === 'text';
+      target.type = showing ? 'password' : 'text';
+      btn.textContent = showing ? 'Show' : 'Hide';
+      btn.setAttribute('aria-pressed', String(!showing));
+    });
+  });
+
   // Setup screen
   document.getElementById('generateBtn').addEventListener('click', () => showGenerateScreen());
   document.getElementById('importBtn').addEventListener('click', () => showImportScreen());
-  document.getElementById('passkeyDerivedBtn').addEventListener('click', () => runPasskeyFlow('create', handleCreatePasskeyIdentity));
+  document.getElementById('passkeyDerivedBtn').addEventListener('click', () => showPasskeyConfirmScreen());
+
+  // Passkey confirmation screen
+  document.getElementById('passkeyConfirmCancelBtn').addEventListener('click', () => showSetupScreen());
+  document.getElementById('passkeyConfirmProceedBtn').addEventListener('click', () => {
+    runPasskeyFlow('create', handleCreatePasskeyIdentity);
+  });
 
   // Generate screen
-  document.getElementById('generateConfirmBtn').addEventListener('click', handleGenerate);
+  document.getElementById('generatePassphrase').addEventListener('input', updateGenerateChecklist);
+  document.getElementById('generatePassphraseConfirm').addEventListener('input', updateGenerateChecklist);
+  document.getElementById('generateForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleGenerate();
+  });
   document.getElementById('generateCancelBtn').addEventListener('click', () => showSetupScreen());
 
   // Unlock screen
-  document.getElementById('unlockBtn').addEventListener('click', handleUnlock);
-  document.getElementById('passkeyUnlockBtn').addEventListener('click', () => runPasskeyFlow('unlock', handlePasskeyUnlock));
-  document.getElementById('unlockPassphrase').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') handleUnlock();
+  document.getElementById('unlockForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleUnlock();
   });
-  document.getElementById('forgetKeyBtn').addEventListener('click', handleForgetKey);
+  document.getElementById('unlockPassphrase').addEventListener('input', () => {
+    setFieldError('unlockError', null, ['unlockPassphrase']);
+  });
+  document.getElementById('passkeyUnlockBtn').addEventListener('click', () => runPasskeyFlow('unlock', handlePasskeyUnlock));
+  document.getElementById('forgetKeyBtn').addEventListener('click', () => showResetScreen('unlock'));
 
   // Import screen
-  document.getElementById('importConfirmBtn').addEventListener('click', handleImport);
-  document.getElementById('importCancelBtn').addEventListener('click', () => showSetupScreen());
+  document.getElementById('privateKeyInput').addEventListener('input', updateImportChecklist);
+  document.getElementById('importPassphrase').addEventListener('input', updateImportChecklist);
+  document.getElementById('importPassphraseConfirm').addEventListener('input', updateImportChecklist);
+  document.getElementById('importForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleImport();
+  });
+  document.getElementById('importCancelBtn').addEventListener('click', () => {
+    clearImportInputs();
+    showSetupScreen();
+  });
 
-  // Main screen
+  // Main screen navigation tabs (click + ArrowLeft/ArrowRight)
+  for (const entry of MAIN_TABS) {
+    const tabEl = document.getElementById(entry.tab);
+    tabEl.addEventListener('click', () => switchMainTab(entry.id));
+    tabEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const idx = MAIN_TABS.findIndex(t => t.id === entry.id);
+      const next = MAIN_TABS[(idx + (e.key === 'ArrowRight' ? 1 : -1) + MAIN_TABS.length) % MAIN_TABS.length];
+      switchMainTab(next.id);
+      document.getElementById(next.tab).focus();
+    });
+  }
+
+  // Identity format switcher
+  document.querySelectorAll('[data-id-format]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      selectedIdentityFormat = btn.dataset.idFormat;
+      renderIdentityField();
+    });
+  });
+
+  // Main screen actions
   document.getElementById('copyBtn').addEventListener('click', handleCopy);
   document.getElementById('autoSignToggle').addEventListener('change', handleAutoSignToggle);
   document.getElementById('sidestrToggle').addEventListener('change', handleSidestrToggle);
-  document.getElementById('exportBtn').addEventListener('click', handleExport);
+  document.getElementById('exportBtn').addEventListener('click', showExportScreen);
+  document.getElementById('settingsExportBtn').addEventListener('click', showExportScreen);
   document.getElementById('lockBtn').addEventListener('click', handleLock);
-  // Same wipe-and-return-to-setup action as the unlock screen's link, surfaced
-  // on the main screen so an existing user can reset to the init state (and
-  // reach the passkey-derived creation flow) without locking first.
-  document.getElementById('resetKeyBtn').addEventListener('click', handleForgetKey);
+  document.getElementById('resetKeyBtn').addEventListener('click', () => showResetScreen('main'));
   document.getElementById('enablePasskeyBtn').addEventListener('click', () => runPasskeyFlow('enable', handleEnablePasskeyUnlock));
+  document.getElementById('removePasskeyBtn').addEventListener('click', handleRemovePasskeyUnlock);
+
+  // Current site quick revoke
+  document.getElementById('currentSiteRevokeBtn').addEventListener('click', async () => {
+    if (!activeTabOrigin) return;
+    await removeTrustedSite(activeTabOrigin);
+    await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
+  });
+
+  // Bulk remove trusted sites (inline confirmation)
+  document.getElementById('clearAllSitesBtn').addEventListener('click', () => {
+    document.getElementById('clearAllConfirm').hidden = false;
+  });
+  document.getElementById('clearAllCancelBtn').addEventListener('click', () => {
+    document.getElementById('clearAllConfirm').hidden = true;
+  });
+  document.getElementById('clearAllConfirmBtn').addEventListener('click', async () => {
+    await chrome.storage.local.set({ podkey_trusted_origins: {} });
+    document.getElementById('clearAllConfirm').hidden = true;
+    await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
+  });
+
+  // Export screen
+  document.querySelectorAll('[data-export-format]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      exportFormat = btn.dataset.exportFormat;
+      renderExportValue();
+    });
+  });
+  document.getElementById('exportRevealBtn').addEventListener('click', () => {
+    exportRevealed = !exportRevealed;
+    renderExportValue();
+  });
+  document.getElementById('exportCopyBtn').addEventListener('click', handleExportCopy);
+  document.getElementById('exportDoneBtn').addEventListener('click', async () => {
+    clearExportState();
+    await checkKeypairStatus();
+  });
+
+  // Reset screen
+  document.getElementById('resetExportFirstBtn').addEventListener('click', showExportScreen);
+  document.getElementById('resetAckCheck').addEventListener('change', (e) => {
+    document.getElementById('resetConfirmBtn').disabled = !e.target.checked;
+  });
+  document.getElementById('resetCancelBtn').addEventListener('click', async () => {
+    if (resetReturnScreen === 'unlock') {
+      await checkKeypairStatus();
+    } else if (currentStatus) {
+      await showMainScreen(currentStatus);
+    } else {
+      await checkKeypairStatus();
+    }
+  });
+  document.getElementById('resetConfirmBtn').addEventListener('click', handleConfirmReset);
 
   // Passkey backup screen
   document.getElementById('backupAckCheck').addEventListener('change', (e) => {
@@ -318,24 +640,17 @@ function setupEventListeners() {
   });
 }
 
-async function registerPrfPasskey(label) {
+async function registerPrfPasskey (label) {
   const prfSalt = newPasskeySalt();
   showFlowStatus('Step 1 of 2: register a passkey. With a security key, insert it, enter its PIN if asked, and touch it.');
   const { credentialId, transports } = await createPasskey(prfSalt, label);
-  // Key material comes from a get() assertion — the operation every future
-  // unlock performs — so what we derive or wrap now is exactly what the
-  // passkey will reproduce later. (Second prompt is the cost of that proof.)
   showFlowStatus('Step 2 of 2: confirm the same passkey once more. Touch your security key again.');
   const prfOutput = await getPasskeyPrf(credentialId, prfSalt, transports);
   hideFlowStatus();
   return { credentialId, transports, prfOutput, prfSalt };
 }
 
-async function handleCreatePasskeyIdentity() {
-  const confirmed = confirm(
-    'This advanced mode derives your identity from a passkey. If the passkey is lost or unavailable, the identity cannot be recovered without the private-key backup you will be shown next.\n\nContinue?'
-  );
-  if (!confirmed) return;
+async function handleCreatePasskeyIdentity () {
   const btn = document.getElementById('passkeyDerivedBtn');
   try {
     btn.disabled = true;
@@ -343,8 +658,6 @@ async function handleCreatePasskeyIdentity() {
     const { credentialId, transports, prfOutput, prfSalt } = await registerPrfPasskey('Podkey Nostr identity');
     const derivationSalt = newPasskeySalt();
     const privateKey = await deriveNostrKey(prfOutput, derivationSalt);
-    // Persist nothing yet: the identity only comes into existence once the
-    // user has acknowledged the backup on the next screen.
     pendingDerivedIdentity = {
       privateKey,
       config: {
@@ -361,41 +674,42 @@ async function handleCreatePasskeyIdentity() {
   }
 }
 
-/**
- * Show the backup-acknowledgment gate for a freshly derived identity.
- */
-function showBackupScreen(privateKey) {
+function showBackupScreen (privateKey) {
   hideAllScreens();
   document.getElementById('backupNsec').textContent = hexToNsec(privateKey);
   document.getElementById('backupAckCheck').checked = false;
   document.getElementById('backupFinishBtn').disabled = true;
-  document.getElementById('passkeyBackupScreen').style.display = 'block';
+  setFieldError('backupError', null);
+  document.getElementById('passkeyBackupScreen').hidden = false;
   currentScreen = 'passkeyBackup';
 }
 
-async function handleBackupCopy() {
+async function handleBackupCopy () {
   if (!pendingDerivedIdentity) return;
+  setFieldError('backupError', null);
   try {
     await navigator.clipboard.writeText(hexToNsec(pendingDerivedIdentity.privateKey));
-    const label = document.querySelector('#backupCopyBtn .btn-copy-label');
+    const btn = document.getElementById('backupCopyBtn');
+    const label = btn.querySelector('.btn-copy-label');
     const original = label.textContent;
     label.textContent = 'Copied';
-    setTimeout(() => { label.textContent = original; }, 2000);
+    btn.classList.add('copied');
+    setTimeout(() => {
+      label.textContent = original;
+      btn.classList.remove('copied');
+    }, 2000);
   } catch (error) {
-    alert('Failed to copy: ' + error.message);
+    setFieldError('backupError', 'Failed to copy: ' + error.message);
   }
 }
 
-async function handleBackupFinish() {
+async function handleBackupFinish () {
   if (!pendingDerivedIdentity) return;
   const btn = document.getElementById('backupFinishBtn');
+  setFieldError('backupError', null);
   try {
     btn.disabled = true;
     btn.textContent = 'Creating…';
-    // Config before key: if this is interrupted after the config write, the
-    // status handler reports a locked passkey identity and the next passkey
-    // unlock re-derives and stores the key — whereas key-before-config left
-    // an orphaned public key and no way back to this identity.
     await chrome.storage.local.set({ [PASSKEY_CONFIG_KEY]: pendingDerivedIdentity.config });
     const response = await chrome.runtime.sendMessage({
       type: 'SET_SESSION_KEY', privateKey: pendingDerivedIdentity.privateKey
@@ -407,14 +721,14 @@ async function handleBackupFinish() {
     pendingDerivedIdentity = null;
     await showMainScreen(response);
   } catch (error) {
-    alert(error.message || 'Could not create a passkey identity.');
+    setFieldError('backupError', error.message || 'Could not create a passkey identity.');
     btn.disabled = !document.getElementById('backupAckCheck').checked;
   } finally {
     btn.textContent = 'Create identity';
   }
 }
 
-async function handleEnablePasskeyUnlock() {
+async function handleEnablePasskeyUnlock () {
   const btn = document.getElementById('enablePasskeyBtn');
   try {
     btn.disabled = true;
@@ -427,18 +741,24 @@ async function handleEnablePasskeyUnlock() {
       v: 1, mode: 'wrapped', credentialId, transports, prfSalt: toBase64Url(prfSalt), wrapped
     } });
     await showMainScreen(await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' }));
-    showFlowStatus('Passkey unlock is ready. Next time, unlock with your passkey instead of your passphrase.');
+    showFlowStatus('Passkey unlock is ready. Next time, unlock with your passkey instead of your passphrase.', { dismissible: true });
   } catch (error) {
     showFlowStatus(error.message || 'Could not set up passkey unlock.', { error: true, retry: handleEnablePasskeyUnlock });
-    // showMainScreen restores the label on success; on failure put it back here
-    const config = await getPasskeyConfig();
-    btn.textContent = config ? 'Replace' : 'Set up';
+    await refreshPasskeySetting();
   } finally {
     btn.disabled = false;
   }
 }
 
-async function handlePasskeyUnlock() {
+async function handleRemovePasskeyUnlock () {
+  const config = await getPasskeyConfig();
+  if (!config || config.mode === 'derived') return;
+  await chrome.storage.local.remove([PASSKEY_CONFIG_KEY]);
+  await refreshPasskeySetting();
+  showFlowStatus('Passkey unlock removed. Unlock with your passphrase next time.', { dismissible: true });
+}
+
+async function handlePasskeyUnlock () {
   const btn = document.getElementById('passkeyUnlockBtn');
   try {
     btn.disabled = true;
@@ -452,7 +772,7 @@ async function handlePasskeyUnlock() {
       : await unwrapPrivateKey(config.wrapped, prfOutput);
     const response = await chrome.runtime.sendMessage({ type: 'SET_SESSION_KEY', privateKey });
     if (response?.error) throw new Error(response.error);
-    showFlowStatus('Unlocked.');
+    showFlowStatus('Unlocked.', { dismissible: true });
     await showMainScreen(response);
     await closeIfUnlockWindow();
   } catch (error) {
@@ -463,30 +783,14 @@ async function handlePasskeyUnlock() {
   }
 }
 
-/**
- * Validate a passphrase + confirmation pair. Returns the passphrase or null
- * (after alerting) when invalid.
- */
-function readPassphrase(passId, confirmId) {
-  const pass = document.getElementById(passId).value;
-  const confirm = document.getElementById(confirmId).value;
-  if (pass.length < 8) {
-    alert('Passphrase must be at least 8 characters.');
-    return null;
+async function handleGenerate () {
+  const pass = document.getElementById('generatePassphrase').value;
+  const confirm = document.getElementById('generatePassphraseConfirm').value;
+  const check = evaluatePassphrasePair(pass, confirm);
+  if (!check.valid) {
+    setFieldError('generateError', check.error, ['generatePassphrase', 'generatePassphraseConfirm']);
+    return;
   }
-  if (pass !== confirm) {
-    alert('Passphrases do not match.');
-    return null;
-  }
-  return pass;
-}
-
-/**
- * Handle generate new keypair (encrypts it under the chosen passphrase)
- */
-async function handleGenerate() {
-  const passphrase = readPassphrase('generatePassphrase', 'generatePassphraseConfirm');
-  if (!passphrase) return;
 
   const btn = document.getElementById('generateConfirmBtn');
   const original = btn.textContent;
@@ -494,30 +798,30 @@ async function handleGenerate() {
     btn.textContent = 'Generating…';
     btn.disabled = true;
 
-    const response = await chrome.runtime.sendMessage({ type: 'GENERATE_KEYPAIR', passphrase });
+    const response = await chrome.runtime.sendMessage({ type: 'GENERATE_KEYPAIR', passphrase: pass });
+    if (response?.error) throw new Error(response.error);
 
     if (DEBUG) console.log('[Podkey] Keypair generated:', response.publicKey);
 
+    document.getElementById('generatePassphrase').value = '';
+    document.getElementById('generatePassphraseConfirm').value = '';
     await showMainScreen({
       exists: true,
       publicKey: response.publicKey,
       did: response.did
     });
   } catch (error) {
-    alert('Error generating keypair: ' + error.message);
+    setFieldError('generateError', error.message || 'Error generating keypair.', ['generatePassphrase']);
   } finally {
     btn.textContent = original;
     btn.disabled = false;
   }
 }
 
-/**
- * Handle unlock: decrypt the vault into the session with the passphrase
- */
-async function handleUnlock() {
+async function handleUnlock () {
   const passphrase = document.getElementById('unlockPassphrase').value;
   if (!passphrase) {
-    alert('Please enter your passphrase.');
+    setFieldError('unlockError', 'Please enter your passphrase.', ['unlockPassphrase']);
     return;
   }
 
@@ -528,8 +832,10 @@ async function handleUnlock() {
     btn.disabled = true;
 
     const response = await chrome.runtime.sendMessage({ type: 'UNLOCK_VAULT', passphrase });
+    if (response?.error) throw new Error(response.error);
 
     document.getElementById('unlockPassphrase').value = '';
+    setFieldError('unlockError', null, ['unlockPassphrase']);
     await showMainScreen({
       exists: true,
       publicKey: response.publicKey,
@@ -537,129 +843,126 @@ async function handleUnlock() {
     });
     await closeIfUnlockWindow();
   } catch (error) {
-    // 'Incorrect passphrase' from the background — keep it on-screen to retry.
-    alert(error.message || 'Unlock failed.');
+    setFieldError('unlockError', error.message || 'Unlock failed.', ['unlockPassphrase']);
   } finally {
     btn.textContent = original;
     btn.disabled = false;
   }
 }
 
-/**
- * Handle lock: drop the in-memory key (vault stays encrypted on disk)
- */
-async function handleLock() {
+async function handleLock () {
+  hideFlowStatus();
   await chrome.runtime.sendMessage({ type: 'LOCK_VAULT' });
   const status = await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' });
-  showUnlockScreen(status);
+  await showUnlockScreen(status);
 }
 
-/**
- * Handle "forget key & start over": wipe the encrypted vault and identity so
- * the user can generate or import a different key. Irreversible.
- */
-async function handleForgetKey(event) {
-  if (event) event.preventDefault();
-  const confirmed = confirm(
-    '⚠️ This deletes the encrypted key stored on this device.\n\n' +
-    'If you have not backed up your private key, you will lose access to this ' +
-    'identity permanently.\n\nContinue?'
-  );
-  if (!confirmed) return;
-
+async function handleConfirmReset () {
+  const clearSites = document.getElementById('resetClearSitesCheck').checked;
   await chrome.storage.session.remove(['podkey_private_key']);
-  await chrome.storage.local.remove(['podkey_vault', 'podkey_public_key', PASSKEY_CONFIG_KEY]);
+  const localKeys = ['podkey_vault', 'podkey_public_key', PASSKEY_CONFIG_KEY];
+  if (clearSites) {
+    localKeys.push('podkey_trusted_origins', 'podkey_auto_sign');
+    await sidestrSettings.disable(chrome.storage.local);
+  }
+  await chrome.storage.local.remove(localKeys);
+  activeMainTab = 'identity';
   showSetupScreen();
 }
 
-/**
- * Handle import keypair
- */
-async function handleImport() {
+async function handleImport () {
+  const privateKey = document.getElementById('privateKeyInput').value.trim();
+  const keyCheck = evaluatePrivateKeyInput(privateKey);
+  if (!keyCheck.valid) {
+    setFieldError('importError', keyCheck.error, ['privateKeyInput']);
+    return;
+  }
+
+  const pass = document.getElementById('importPassphrase').value;
+  const confirm = document.getElementById('importPassphraseConfirm').value;
+  const passCheck = evaluatePassphrasePair(pass, confirm);
+  if (!passCheck.valid) {
+    setFieldError('importError', passCheck.error, ['importPassphrase', 'importPassphraseConfirm']);
+    return;
+  }
+
+  const btn = document.getElementById('importConfirmBtn');
+  const original = btn.textContent;
   try {
-    const privateKey = document.getElementById('privateKeyInput').value.trim();
-
-    if (!privateKey) {
-      alert('Please enter a private key');
-      return;
-    }
-
-    const passphrase = readPassphrase('importPassphrase', 'importPassphraseConfirm');
-    if (!passphrase) return;
-
-    const btn = document.getElementById('importConfirmBtn');
-    btn.textContent = 'Importing...';
+    btn.textContent = 'Importing…';
     btn.disabled = true;
 
     const response = await chrome.runtime.sendMessage({
       type: 'IMPORT_KEYPAIR',
       privateKey,
-      passphrase
+      passphrase: pass
     });
+    if (response?.error) throw new Error(response.error);
 
     if (DEBUG) console.log('[Podkey] Keypair imported:', response.publicKey);
 
-    // Clear inputs (private key + passphrases)
-    document.getElementById('privateKeyInput').value = '';
-    document.getElementById('importPassphrase').value = '';
-    document.getElementById('importPassphraseConfirm').value = '';
-
-    // Show main screen
+    clearImportInputs();
     await showMainScreen({
       exists: true,
       publicKey: response.publicKey,
       did: response.did
     });
   } catch (error) {
-    alert('Error importing keypair: ' + error.message);
-    document.getElementById('importConfirmBtn').textContent = 'Import';
-    document.getElementById('importConfirmBtn').disabled = false;
+    setFieldError('importError', error.message || 'Error importing keypair.', ['privateKeyInput']);
+  } finally {
+    btn.textContent = original;
+    btn.disabled = false;
   }
 }
 
-/**
- * Handle copy public key
- */
-async function handleCopy() {
-  const publicKey = document.getElementById('publicKey').textContent;
+async function handleCopy () {
+  if (!currentStatus?.publicKey) return;
+  const { value, copyLabel } = formatIdentity(currentStatus.publicKey, selectedIdentityFormat);
+  setFieldError('copyError', null);
 
   try {
-    await navigator.clipboard.writeText(publicKey);
-
+    await navigator.clipboard.writeText(value);
     const btn = document.getElementById('copyBtn');
     const labelEl = btn.querySelector('.btn-copy-label');
-    const originalText = labelEl.textContent;
     labelEl.textContent = 'Copied';
     btn.classList.add('copied');
 
     setTimeout(() => {
-      labelEl.textContent = originalText;
+      labelEl.textContent = copyLabel;
       btn.classList.remove('copied');
     }, 2000);
   } catch (error) {
-    alert('Failed to copy: ' + error.message);
+    setFieldError('copyError', 'Failed to copy: ' + error.message);
   }
 }
 
-/**
- * Handle auto-sign toggle
- */
-async function handleAutoSignToggle(event) {
-  const enabled = event.target.checked;
+async function handleExportCopy () {
+  if (!exportKeyHex) return;
+  setFieldError('exportError', null);
+  const value = exportFormat === 'nsec' ? hexToNsec(exportKeyHex) : exportKeyHex;
+  const defaultLabel = exportFormat === 'nsec' ? 'Copy nsec' : 'Copy hex key';
 
-  await chrome.storage.local.set({
-    podkey_auto_sign: enabled
-  });
+  try {
+    await navigator.clipboard.writeText(value);
+    const btn = document.getElementById('exportCopyBtn');
+    const labelEl = btn.querySelector('.btn-copy-label');
+    labelEl.textContent = 'Copied';
+    btn.classList.add('copied');
 
-  console.log('[Podkey] Auto-sign:', enabled);
+    setTimeout(() => {
+      labelEl.textContent = defaultLabel;
+      btn.classList.remove('copied');
+    }, 2000);
+  } catch (error) {
+    setFieldError('exportError', 'Failed to copy: ' + error.message);
+  }
 }
 
-/**
- * Sidechain spends (sidestr): off until turned on, here or in the spend window
- * when a site first asks. Lists the chains in use with the signer Podkey
- * settled on for each; Forget drops a chain's pin and cached state.
- */
-async function loadSidestrSettings() {
+async function handleAutoSignToggle (event) {
+  await chrome.storage.local.set({ podkey_auto_sign: event.target.checked });
+}
+
+async function loadSidestrSettings () {
   const s = await sidestrSettings.load(chrome.storage.local);
   document.getElementById('sidestrToggle').checked = s.enabled;
   const listEl = document.getElementById('sidestrChains');
@@ -675,6 +978,7 @@ async function loadSidestrSettings() {
     label.textContent = `${chainId} · signer ${signer.slice(0, 8)}…`;
     label.title = `${chainId}, signer ${signer}`;
     const btn = document.createElement('button');
+    btn.type = 'button';
     btn.className = 'btn-remove';
     btn.textContent = 'Forget';
     btn.addEventListener('click', async () => {
@@ -687,61 +991,30 @@ async function loadSidestrSettings() {
   }
 }
 
-async function handleSidestrToggle(event) {
+async function handleSidestrToggle (event) {
   if (event.target.checked) await sidestrSettings.enable(chrome.storage.local);
   else await sidestrSettings.disable(chrome.storage.local);
   await loadSidestrSettings();
 }
 
-/**
- * Handle export private key
- */
-async function handleExport() {
-  const confirmed = confirm(
-    'Show your private key?\n\n' +
-    'Anyone who sees it can act as you, everywhere you use this identity. ' +
-    'Only continue if you are saving a backup somewhere private.'
-  );
-
-  if (!confirmed) return;
-
-  try {
-    // The unlocked private key lives in session storage. If the vault is locked
-    // (e.g. after a browser restart) there is nothing to export until unlocked.
-    let { podkey_private_key: privateKey } = await chrome.storage.session.get(['podkey_private_key']);
-    if (!privateKey) {
-      ({ podkey_private_key: privateKey } = await chrome.storage.local.get(['podkey_private_key']));
-    }
-
-    if (!privateKey) {
-      alert('Podkey is locked. Unlock with your passphrase first, then export.');
-      return;
-    }
-
-    // nsec is the form other Nostr apps (and Podkey's own import) accept.
-    prompt('Your private key (nsec). Keep it private:', hexToNsec(privateKey));
-  } catch (error) {
-    alert('Error exporting key: ' + error.message);
-  }
-}
-
-/**
- * Load and display trusted sites
- */
-async function loadTrustedSites() {
+async function loadTrustedSites () {
   const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
 
   const listEl = document.getElementById('trustedList');
   const origins = Object.keys(trusted);
+  document.getElementById('sitesCount').textContent = String(origins.length);
+  document.getElementById('clearAllSitesBtn').hidden = origins.length < 2;
+  if (origins.length < 2) {
+    document.getElementById('clearAllConfirm').hidden = true;
+  }
 
-  // Rebuild the list with the DOM API only — no innerHTML on this surface,
-  // since origin strings originate from web pages.
+  // Rebuild with DOM API only — never innerHTML for page-origin strings.
   listEl.replaceChildren();
 
   if (origins.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent = 'No trusted sites yet';
+    empty.textContent = 'No trusted sites yet. Sites you approve appear here so you can revoke access anytime.';
     listEl.appendChild(empty);
     return;
   }
@@ -753,15 +1026,17 @@ async function loadTrustedSites() {
     const span = document.createElement('span');
     span.className = 'trusted-origin';
     span.textContent = origin;
+    span.title = origin;
 
     const btn = document.createElement('button');
+    btn.type = 'button';
     btn.className = 'btn-remove';
     btn.dataset.origin = origin;
     btn.textContent = 'Remove';
 
     btn.addEventListener('click', async () => {
       await removeTrustedSite(origin);
-      await loadTrustedSites(); // Reload
+      await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
     });
 
     div.appendChild(span);
@@ -770,24 +1045,32 @@ async function loadTrustedSites() {
   });
 }
 
-/**
- * Remove a trusted site
- */
-async function removeTrustedSite(origin) {
+async function removeTrustedSite (origin) {
   const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
-
   delete trusted[origin];
-
-  await chrome.storage.local.set({
-    podkey_trusted_origins: trusted
-  });
-
-  console.log('[Podkey] Removed trusted site:', origin);
+  await chrome.storage.local.set({ podkey_trusted_origins: trusted });
 }
 
-// Listen for storage changes (local for trusted sites / pubkey, session for private key)
+// Keep the open popup in sync with lock/unlock and settings changes from other windows
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if ((areaName === 'local' || areaName === 'session') && currentScreen === 'main') {
+  if (areaName === 'session' && 'podkey_private_key' in changes) {
+    if (currentScreen === 'main' || currentScreen === 'export' || currentScreen === 'unlock') {
+      checkKeypairStatus();
+    }
+    return;
+  }
+  if (areaName !== 'local' || currentScreen !== 'main') return;
+  if ('podkey_trusted_origins' in changes) {
     loadTrustedSites();
+    refreshCurrentSiteBar();
+  }
+  if ('podkey_auto_sign' in changes) {
+    document.getElementById('autoSignToggle').checked = Boolean(changes.podkey_auto_sign.newValue);
+  }
+  if ('podkey_sidestr' in changes) {
+    loadSidestrSettings();
+  }
+  if (PASSKEY_CONFIG_KEY in changes) {
+    refreshPasskeySetting();
   }
 });
