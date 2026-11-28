@@ -1,3 +1,4 @@
+import { base64urlnopad } from '@scure/base';
 import { bytesToHex, hexToBytes, randomBytes } from '@noble/hashes/utils';
 import { getPublicKey } from './crypto.js';
 
@@ -12,15 +13,12 @@ const DERIVE_INFO = new TextEncoder().encode('podkey/nostr-secret/v1');
 const WRAP_INFO = new TextEncoder().encode('podkey/wrap/v1');
 
 export function toBase64Url (bytes) {
-  let binary = '';
-  for (const byte of new Uint8Array(bytes)) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  // new Uint8Array() so an ArrayBuffer (from subtle.encrypt) is accepted too
+  return base64urlnopad.encode(new Uint8Array(bytes));
 }
 
 export function fromBase64Url (value) {
-  const base64 = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
-  const binary = atob(base64);
-  return Uint8Array.from(binary, char => char.charCodeAt(0));
+  return base64urlnopad.decode(value);
 }
 
 async function hkdf (secret, salt, info) {

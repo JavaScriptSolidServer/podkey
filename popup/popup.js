@@ -15,10 +15,17 @@ import {
 import { hexToNsec } from '../src/keyformat.js';
 import * as sidestrSettings from '../src/sidestr/settings.js';
 import {
+  changeSite,
   evaluatePassphrasePair,
   evaluatePrivateKeyInput,
   extractWebOrigin,
-  formatIdentity
+  finishDerivedIdentity,
+  formatIdentity,
+  loadSiteState,
+  readLegacyKey,
+  sealLegacy,
+  storeWrappedPasskey,
+  unlockForExport
 } from './popup-helpers.js';
 
 // Set DEBUG=true to log identity material (public key / DID) for local
@@ -92,8 +99,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 const FLOW_HANDLERS = {
   create: () => handleCreatePasskeyIdentity(),
   enable: () => handleEnablePasskeyUnlock(),
-  unlock: () => handlePasskeyUnlock()
+  unlock: () => handlePasskeyUnlock(),
+  export: () => handleDerivedExport()
 };
+
+const send = (message) => chrome.runtime.sendMessage(message);
+const readSessionKey = async () => (await chrome.storage.session.get(['podkey_private_key'])).podkey_private_key;
 
 /** Resolve once this document has focus (at once if it already has). */
 function whenFocused () {
@@ -180,6 +191,12 @@ async function checkKeypairStatus () {
     const response = await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' });
     if (DEBUG) console.log('[Podkey Popup] Keypair status response:', response);
 
+    // A key an older Podkey left unencrypted comes first: whatever else is
+    // true, the person has to export or seal it before it is lost or left on disk.
+    if (response.legacyPlaintextKey) {
+      showLegacyScreen(response);
+      return;
+    }
     const state = response.state || (response.exists ? 'unlocked' : 'none');
     if (state === 'unlocked') {
       await showMainScreen(response);
@@ -219,6 +236,41 @@ function showSetupScreen () {
   currentStatus = null;
   document.getElementById('setupScreen').hidden = false;
   currentScreen = 'setup';
+}
+
+function showLegacyScreen (status) {
+  hideAllScreens();
+  hideFlowStatus();
+  currentStatus = status || null;
+  document.getElementById('legacyPassphrase').value = '';
+  document.getElementById('legacyPassphraseConfirm').value = '';
+  resetPasswordToggle('legacyPassphrase');
+  resetPasswordToggle('legacyPassphraseConfirm');
+  setFieldError('legacyError', null, ['legacyPassphrase', 'legacyPassphraseConfirm']);
+  document.getElementById('legacyScreen').hidden = false;
+  currentScreen = 'legacy';
+  document.getElementById('legacyPassphrase').focus();
+}
+
+async function handleLegacySeal () {
+  const pass = document.getElementById('legacyPassphrase').value;
+  const confirm = document.getElementById('legacyPassphraseConfirm').value;
+  const btn = document.getElementById('legacySealBtn');
+  const original = btn.textContent;
+  setFieldError('legacyError', null, ['legacyPassphrase', 'legacyPassphraseConfirm']);
+  try {
+    btn.textContent = 'Sealing…';
+    btn.disabled = true;
+    await sealLegacy(pass, confirm, { send });
+    document.getElementById('legacyPassphrase').value = '';
+    document.getElementById('legacyPassphraseConfirm').value = '';
+    await checkKeypairStatus();
+  } catch (error) {
+    setFieldError('legacyError', error.message || 'Could not seal the key.', ['legacyPassphrase', 'legacyPassphraseConfirm']);
+  } finally {
+    btn.textContent = original;
+    btn.disabled = false;
+  }
 }
 
 function showPasskeyConfirmScreen () {
@@ -362,21 +414,38 @@ async function refreshCurrentSiteBar () {
       return;
     }
     activeTabOrigin = origin;
-    const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
-    const isTrusted = trusted[origin] !== undefined;
+    const site = await loadSiteState(origin, { send });
     document.getElementById('currentSiteOrigin').textContent = new URL(origin).host;
     document.getElementById('currentSiteOrigin').title = origin;
-    const dot = document.getElementById('currentSiteDot');
+    document.getElementById('currentSiteDot').classList.toggle('trusted', site.trusted);
     const state = document.getElementById('currentSiteState');
-    dot.classList.toggle('trusted', isTrusted);
-    state.classList.toggle('trusted', isTrusted);
-    state.textContent = isTrusted ? 'Trusted' : 'Not trusted';
-    document.getElementById('currentSiteRevokeBtn').hidden = !isTrusted;
+    state.classList.toggle('trusted', site.trusted);
+    state.textContent = site.stateText;
+    document.getElementById('currentSiteTrustBtn').hidden = !site.showTrust;
+    document.getElementById('currentSiteRevokeBtn').hidden = !site.showRevoke;
+    document.getElementById('currentSiteOffToggle').checked = site.disabled;
+    setFieldError('currentSiteError', null);
     bar.hidden = false;
   } catch {
     bar.hidden = true;
     activeTabOrigin = null;
   }
+}
+
+/** Apply one per-site change through the worker, then redraw the strip and list. */
+async function applySiteAction (action) {
+  if (!activeTabOrigin) return;
+  setFieldError('currentSiteError', null);
+  try {
+    await changeSite(action, activeTabOrigin, { send });
+    // Disabling or re-enabling changes which scripts the page loads: only a reload applies it.
+    document.getElementById('currentSiteReload').hidden = action !== 'disable' && action !== 'enable';
+  } catch (error) {
+    setFieldError('currentSiteError', error.message || 'Could not change this site.');
+  }
+  const reloadHidden = document.getElementById('currentSiteReload').hidden;
+  await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
+  document.getElementById('currentSiteReload').hidden = reloadHidden;
 }
 
 async function refreshPasskeySetting () {
@@ -420,6 +489,12 @@ function clearExportState () {
   exportRevealed = false;
   const valEl = document.getElementById('exportKeyValue');
   if (valEl) valEl.textContent = '••••••••••••••••••••••••••••••••';
+  const pass = document.getElementById('exportPassphrase');
+  if (pass) pass.value = '';
+  const content = document.getElementById('exportContent');
+  if (content) content.hidden = true;
+  const gate = document.getElementById('exportGateForm');
+  if (gate) gate.hidden = false;
 }
 
 function renderExportValue () {
@@ -447,31 +522,101 @@ function renderExportValue () {
   valEl.textContent = exportRevealed ? formatted : '••••••••••••••••••••••••••••••••';
 }
 
-async function showExportScreen () {
-  setFieldError('exportError', null);
-  let { podkey_private_key: privateKey } = await chrome.storage.session.get(['podkey_private_key']);
-  if (!privateKey) {
-    ({ podkey_private_key: privateKey } = await chrome.storage.local.get(['podkey_private_key']));
-  }
-  if (!privateKey) {
-    showFlowStatus('Podkey is locked. Unlock your key first to export a backup.', { error: true, dismissible: true });
-    return;
-  }
-  hideAllScreens();
-  hideFlowStatus();
+/** Show the key controls. Only called with a key the person has proved they may see. */
+function revealExportContent (privateKey) {
   exportKeyHex = privateKey;
   exportFormat = 'nsec';
   exportRevealed = false;
+  document.getElementById('exportPassphrase').value = '';
+  document.getElementById('exportGateForm').hidden = true;
+  document.getElementById('exportContent').hidden = false;
   renderExportValue();
+}
+
+/**
+ * Open the export screen. A vault key stays hidden behind the passphrase (or a
+ * fresh passkey for a derived identity); only the legacy plaintext key, which
+ * has no passphrase to ask for, is shown without the gate.
+ */
+async function showExportScreen (source = 'vault') {
+  setFieldError('exportError', null);
+  let legacyKey = null;
+  let derived = false;
+  if (source === 'legacy') {
+    legacyKey = await readLegacyKey(chrome.storage.local);
+    if (!legacyKey) {
+      showFlowStatus('No unencrypted key was found to export.', { error: true, dismissible: true });
+      return;
+    }
+  } else {
+    if (!(await readSessionKey())) {
+      showFlowStatus('Podkey is locked. Unlock your key first to export a backup.', { error: true, dismissible: true });
+      return;
+    }
+    derived = (await getPasskeyConfig())?.mode === 'derived';
+  }
+  hideAllScreens();
+  hideFlowStatus();
+  document.getElementById('exportPassphraseLabel').hidden = derived;
+  document.getElementById('exportPassphraseWrap').hidden = derived;
+  document.getElementById('exportGateBtn').textContent = derived ? 'Confirm with your passkey' : 'Show backup key';
   document.getElementById('exportScreen').hidden = false;
   currentScreen = 'export';
+  if (legacyKey) {
+    revealExportContent(legacyKey);
+  } else {
+    renderExportValue();
+    document.getElementById(derived ? 'exportGateBtn' : 'exportPassphrase').focus();
+  }
+}
+
+async function handleExportGate () {
+  setFieldError('exportError', null);
+  if (document.getElementById('exportPassphraseWrap').hidden) {
+    await runPasskeyFlow('export', handleDerivedExport);
+    return;
+  }
+  const btn = document.getElementById('exportGateBtn');
+  const original = btn.textContent;
+  try {
+    btn.textContent = 'Checking…';
+    btn.disabled = true;
+    const key = await unlockForExport(document.getElementById('exportPassphrase').value, { send, readSessionKey });
+    revealExportContent(key);
+  } catch (error) {
+    setFieldError('exportError', error.message || 'Could not verify your passphrase.', ['exportPassphrase']);
+  } finally {
+    btn.textContent = original;
+    btn.disabled = false;
+  }
+}
+
+/**
+ * Export for an identity derived from a passkey, which has no passphrase: the
+ * person proves themselves by asserting the passkey again, and the key it
+ * derives must equal the unlocked one.
+ */
+async function handleDerivedExport () {
+  try {
+    const config = await getPasskeyConfig();
+    if (config?.mode !== 'derived') throw new Error('This identity is not derived from a passkey');
+    showFlowStatus('Use your passkey to confirm. With a security key, insert it, enter its PIN if asked, and touch it.');
+    const prfOutput = await getPasskeyPrf(config.credentialId, fromBase64Url(config.prfSalt), config.transports);
+    const derived = await deriveNostrKey(prfOutput, fromBase64Url(config.derivationSalt));
+    if (derived !== (await readSessionKey())) throw new Error('That passkey does not match the unlocked identity');
+    await showExportScreen('vault');
+    revealExportContent(derived);
+    hideFlowStatus();
+  } catch (error) {
+    showFlowStatus(error.message || 'Could not confirm your passkey.', { error: true, retry: handleDerivedExport });
+  }
 }
 
 function showResetScreen (returnTo) {
   hideAllScreens();
   hideFlowStatus();
   resetReturnScreen = returnTo;
-  document.getElementById('resetExportFirstBtn').hidden = returnTo !== 'main';
+  document.getElementById('resetExportFirstBtn').hidden = returnTo !== 'main' && returnTo !== 'legacy';
   document.getElementById('resetClearSitesCheck').checked = true;
   document.getElementById('resetAckCheck').checked = false;
   document.getElementById('resetConfirmBtn').disabled = true;
@@ -568,19 +713,27 @@ function setupEventListeners () {
   document.getElementById('copyBtn').addEventListener('click', handleCopy);
   document.getElementById('autoSignToggle').addEventListener('change', handleAutoSignToggle);
   document.getElementById('sidestrToggle').addEventListener('change', handleSidestrToggle);
-  document.getElementById('exportBtn').addEventListener('click', showExportScreen);
-  document.getElementById('settingsExportBtn').addEventListener('click', showExportScreen);
+  document.getElementById('exportBtn').addEventListener('click', () => showExportScreen());
+  document.getElementById('settingsExportBtn').addEventListener('click', () => showExportScreen());
   document.getElementById('lockBtn').addEventListener('click', handleLock);
   document.getElementById('resetKeyBtn').addEventListener('click', () => showResetScreen('main'));
   document.getElementById('enablePasskeyBtn').addEventListener('click', () => runPasskeyFlow('enable', handleEnablePasskeyUnlock));
   document.getElementById('removePasskeyBtn').addEventListener('click', handleRemovePasskeyUnlock);
 
-  // Current site quick revoke
-  document.getElementById('currentSiteRevokeBtn').addEventListener('click', async () => {
-    if (!activeTabOrigin) return;
-    await removeTrustedSite(activeTabOrigin);
-    await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
+  // Current site: trust, revoke, and the per-site off switch
+  document.getElementById('currentSiteTrustBtn').addEventListener('click', () => applySiteAction('trust'));
+  document.getElementById('currentSiteRevokeBtn').addEventListener('click', () => applySiteAction('revoke'));
+  document.getElementById('currentSiteOffToggle').addEventListener('change', (e) => {
+    applySiteAction(e.target.checked ? 'disable' : 'enable');
   });
+
+  // Legacy plaintext key screen
+  document.getElementById('legacyExportBtn').addEventListener('click', () => showExportScreen('legacy'));
+  document.getElementById('legacyForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleLegacySeal();
+  });
+  document.getElementById('legacyForgetBtn').addEventListener('click', () => showResetScreen('legacy'));
 
   // Bulk remove trusted sites (inline confirmation)
   document.getElementById('clearAllSitesBtn').addEventListener('click', () => {
@@ -590,7 +743,8 @@ function setupEventListeners () {
     document.getElementById('clearAllConfirm').hidden = true;
   });
   document.getElementById('clearAllConfirmBtn').addEventListener('click', async () => {
-    await chrome.storage.local.set({ podkey_trusted_origins: {} });
+    const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
+    for (const origin of Object.keys(trusted)) await removeTrustedSite(origin);
     document.getElementById('clearAllConfirm').hidden = true;
     await Promise.all([loadTrustedSites(), refreshCurrentSiteBar()]);
   });
@@ -606,6 +760,10 @@ function setupEventListeners () {
     exportRevealed = !exportRevealed;
     renderExportValue();
   });
+  document.getElementById('exportGateForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleExportGate();
+  });
   document.getElementById('exportCopyBtn').addEventListener('click', handleExportCopy);
   document.getElementById('exportDoneBtn').addEventListener('click', async () => {
     clearExportState();
@@ -613,12 +771,14 @@ function setupEventListeners () {
   });
 
   // Reset screen
-  document.getElementById('resetExportFirstBtn').addEventListener('click', showExportScreen);
+  document.getElementById('resetExportFirstBtn').addEventListener('click', () => {
+    return showExportScreen(resetReturnScreen === 'legacy' ? 'legacy' : 'vault');
+  });
   document.getElementById('resetAckCheck').addEventListener('change', (e) => {
     document.getElementById('resetConfirmBtn').disabled = !e.target.checked;
   });
   document.getElementById('resetCancelBtn').addEventListener('click', async () => {
-    if (resetReturnScreen === 'unlock') {
+    if (resetReturnScreen !== 'main') {
       await checkKeypairStatus();
     } else if (currentStatus) {
       await showMainScreen(currentStatus);
@@ -710,14 +870,9 @@ async function handleBackupFinish () {
   try {
     btn.disabled = true;
     btn.textContent = 'Creating…';
-    await chrome.storage.local.set({ [PASSKEY_CONFIG_KEY]: pendingDerivedIdentity.config });
-    const response = await chrome.runtime.sendMessage({
-      type: 'SET_SESSION_KEY', privateKey: pendingDerivedIdentity.privateKey
+    const response = await finishDerivedIdentity(pendingDerivedIdentity, {
+      send, storage: chrome.storage.local, configKey: PASSKEY_CONFIG_KEY
     });
-    if (response?.error) {
-      await chrome.storage.local.remove([PASSKEY_CONFIG_KEY]);
-      throw new Error(response.error);
-    }
     pendingDerivedIdentity = null;
     await showMainScreen(response);
   } catch (error) {
@@ -736,11 +891,14 @@ async function handleEnablePasskeyUnlock () {
     const { podkey_private_key: privateKey } = await chrome.storage.session.get(['podkey_private_key']);
     if (!privateKey) throw new Error('Unlock Podkey before setting up passkey unlock');
     const { credentialId, transports, prfOutput, prfSalt } = await registerPrfPasskey('Podkey unlock');
-    const wrapped = await wrapPrivateKey(privateKey, prfOutput);
-    await chrome.storage.local.set({ [PASSKEY_CONFIG_KEY]: {
-      v: 1, mode: 'wrapped', credentialId, transports, prfSalt: toBase64Url(prfSalt), wrapped
-    } });
-    await showMainScreen(await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' }));
+    await storeWrappedPasskey(privateKey, { credentialId, transports, prfOutput, prfSalt }, {
+      storage: chrome.storage.local,
+      configKey: PASSKEY_CONFIG_KEY,
+      wrap: wrapPrivateKey,
+      unwrap: unwrapPrivateKey,
+      encode: toBase64Url
+    });
+    await showMainScreen(await send({ type: 'GET_KEYPAIR_STATUS' }));
     showFlowStatus('Passkey unlock is ready. Next time, unlock with your passkey instead of your passphrase.', { dismissible: true });
   } catch (error) {
     showFlowStatus(error.message || 'Could not set up passkey unlock.', { error: true, retry: handleEnablePasskeyUnlock });
@@ -860,9 +1018,10 @@ async function handleLock () {
 async function handleConfirmReset () {
   const clearSites = document.getElementById('resetClearSitesCheck').checked;
   await chrome.storage.session.remove(['podkey_private_key']);
-  const localKeys = ['podkey_vault', 'podkey_public_key', PASSKEY_CONFIG_KEY];
+  // podkey_private_key is the unencrypted copy older versions left behind
+  const localKeys = ['podkey_vault', 'podkey_public_key', 'podkey_private_key', PASSKEY_CONFIG_KEY];
   if (clearSites) {
-    localKeys.push('podkey_trusted_origins', 'podkey_auto_sign');
+    localKeys.push('podkey_trusted_origins', 'podkey_disabled_origins', 'podkey_auto_sign');
     await sidestrSettings.disable(chrome.storage.local);
   }
   await chrome.storage.local.remove(localKeys);
@@ -1046,9 +1205,7 @@ async function loadTrustedSites () {
 }
 
 async function removeTrustedSite (origin) {
-  const { podkey_trusted_origins: trusted = {} } = await chrome.storage.local.get(['podkey_trusted_origins']);
-  delete trusted[origin];
-  await chrome.storage.local.set({ podkey_trusted_origins: trusted });
+  await changeSite('revoke', origin, { send });
 }
 
 // Keep the open popup in sync with lock/unlock and settings changes from other windows
@@ -1060,7 +1217,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     return;
   }
   if (areaName !== 'local' || currentScreen !== 'main') return;
-  if ('podkey_trusted_origins' in changes) {
+  if ('podkey_trusted_origins' in changes || 'podkey_disabled_origins' in changes) {
     loadTrustedSites();
     refreshCurrentSiteBar();
   }

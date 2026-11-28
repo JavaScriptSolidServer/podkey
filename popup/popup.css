@@ -272,6 +272,7 @@ h2 {
 .site-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
   padding: 8px 11px;
@@ -320,6 +321,27 @@ h2 {
 
 .site-bar-state.trusted {
   color: var(--safe);
+}
+
+.site-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-basis: 100%;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.site-bar-off {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.site-bar-note {
+  font-weight: 600;
 }
 
 /* ---- Segmented navigation tabs ---- */

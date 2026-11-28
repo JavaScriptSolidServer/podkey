@@ -83,3 +83,10 @@ describe('extractWebOrigin', () => {
     assert.equal(extractWebOrigin(undefined), null);
   });
 });
+
+describe('evaluatePassphrasePair length rule', () => {
+  it('counts code points, so four emoji are too short and eight pass', () => {
+    assert.equal(evaluatePassphrasePair('😀😀😀😀', '😀😀😀😀').lengthOk, false);
+    assert.equal(evaluatePassphrasePair('😀'.repeat(8), '😀'.repeat(8)).valid, true);
+  });
+});

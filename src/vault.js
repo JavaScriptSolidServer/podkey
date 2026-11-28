@@ -18,10 +18,22 @@ import { bytesToHex, hexToBytes, randomBytes } from '@noble/hashes/utils';
 const VAULT_KEY = 'podkey_vault';
 const MIN_PASSPHRASE = 8;
 
-// scrypt cost — interactive-login grade. Stored inside the blob so the
-// parameters travel with the ciphertext and can be raised later without
-// breaking vaults sealed by older versions.
-const DEFAULT_KDF = { N: 1 << 16, r: 8, p: 1, dkLen: 32 };
+// scrypt cost. Stored inside the blob so the parameters travel with the
+// ciphertext: vaults sealed at the earlier N=2^16 still open, and new ones get
+// 2^17 (about 128 MiB, within noble's default memory cap) to raise the price of
+// offline guessing.
+const DEFAULT_KDF = { N: 1 << 17, r: 8, p: 1, dkLen: 32 };
+
+/**
+ * Passphrase length as people count it: code points after NFKC, the same form
+ * the KDF hashes. UTF-16 units would let four emoji pass an 8-character rule.
+ * Applies to new passphrases only, never to unlocking an existing vault.
+ * @param {string} passphrase
+ * @returns {number}
+ */
+export function passphraseLength (passphrase) {
+  return [...passphrase.normalize('NFKC')].length;
+}
 
 function deriveKeyBytes (passphrase, salt, kdf) {
   return scrypt(new TextEncoder().encode(passphrase.normalize('NFKC')), salt, kdf);
@@ -43,7 +55,7 @@ export async function encryptPrivateKey (privateKeyHex, passphrase, kdf = DEFAUL
   if (!/^[0-9a-fA-F]{64}$/.test(privateKeyHex)) {
     throw new Error('Private key must be 64-char hex');
   }
-  if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE) {
+  if (typeof passphrase !== 'string' || passphraseLength(passphrase) < MIN_PASSPHRASE) {
     throw new Error(`Passphrase must be at least ${MIN_PASSPHRASE} characters`);
   }
 

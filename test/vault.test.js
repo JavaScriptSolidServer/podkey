@@ -66,3 +66,29 @@ test('uses a fresh salt and iv per encryption (no reuse)', async () => {
 test('rejects an unrecognised vault format', async () => {
   await assert.rejects(() => decryptPrivateKey({ v: 99 }, PASS), /Unrecognised vault format/);
 });
+
+test('a vault sealed at the earlier N=2^16 still opens', async () => {
+  const { readFileSync } = await import('node:fs');
+  const old = JSON.parse(readFileSync(new URL('./fixtures/vault-scrypt-n16.json', import.meta.url), 'utf8'));
+  assert.equal(old.N, 65536);
+  assert.equal(await decryptPrivateKey(old, 'legacy passphrase 2^16'), PRIVKEY);
+  await assert.rejects(decryptPrivateKey(old, 'not the passphrase'), /Incorrect passphrase/);
+});
+
+test('new vaults default to scrypt N=2^17', async () => {
+  const blob = await encryptPrivateKey(PRIVKEY, PASS);
+  assert.equal(blob.N, 131072);
+  assert.equal(blob.r, 8);
+  assert.equal(await decryptPrivateKey(blob, PASS), PRIVKEY);
+});
+
+test('the minimum passphrase length counts code points after NFKC, for new passphrases only', async () => {
+  // four emoji are eight UTF-16 units but only four characters
+  await assert.rejects(encryptPrivateKey(PRIVKEY, '😀😀😀😀', CHEAP_KDF), /at least 8/);
+  const blob = await encryptPrivateKey(PRIVKEY, '😀'.repeat(8), CHEAP_KDF);
+  assert.equal(await decryptPrivateKey(blob, '😀'.repeat(8)), PRIVKEY);
+  // NFKC folds the full-width letters to ASCII, so seven code points stay too short
+  await assert.rejects(encryptPrivateKey(PRIVKEY, 'ａｂｃｄｅｆｇ', CHEAP_KDF), /at least 8/);
+  // unlocking never applies the rule: a short passphrase still derives and simply fails the tag
+  await assert.rejects(decryptPrivateKey(blob, '😀'), /Incorrect passphrase/);
+});
