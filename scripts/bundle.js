@@ -57,6 +57,19 @@ async function bundle () {
       minify: false
     });
 
+    // spend.js is loaded as a module and reaches bare specifiers (@scure/base)
+    // through src/sidestr/core.js, so it is bundled too.
+    await build({
+      entryPoints: [join(rootDir, 'popup/spend.js')],
+      bundle: true,
+      outfile: join(rootDir, 'popup/spend.bundle.js'),
+      format: 'esm',
+      platform: 'browser',
+      target: 'es2020',
+      sourcemap: false,
+      minify: false
+    });
+
     console.log('✅ Background service worker bundled successfully!');
     console.log('   Output: src/background.bundle.js, src/nip98-interceptor.bundle.js\n');
 

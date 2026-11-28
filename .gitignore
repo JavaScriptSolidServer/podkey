@@ -12,3 +12,4 @@ src/background.bundle.js
 popup/popup.bundle.js
 build.json
 src/nip98-interceptor.bundle.js
+popup/spend.bundle.js
