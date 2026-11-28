@@ -33,6 +33,32 @@ const DEBUG = false;
 
 if (DEBUG) console.log('[Podkey] Background service worker started');
 
+/**
+ * Keep the toolbar icon badge and tooltip in sync with lock state so the user
+ * can see at a glance whether Podkey is unlocked or locked.
+ */
+async function updateActionBadge () {
+  if (!chrome.action?.setBadgeText) return;
+  try {
+    if (await hasKeypair()) {
+      await chrome.action.setBadgeText({ text: '' });
+      await chrome.action.setTitle?.({ title: 'Podkey — Unlocked' });
+      return;
+    }
+    const { podkey_passkey: passkey } = await chrome.storage.local.get(['podkey_passkey']);
+    if ((await hasVault()) || passkey) {
+      await chrome.action.setBadgeBackgroundColor?.({ color: '#475569' });
+      await chrome.action.setBadgeText({ text: 'LOCK' });
+      await chrome.action.setTitle?.({ title: 'Podkey — Locked (click to unlock)' });
+      return;
+    }
+    await chrome.action.setBadgeText({ text: '' });
+    await chrome.action.setTitle?.({ title: 'Podkey — Set up your key' });
+  } catch {
+    // Non-fatal: badge updates must never interrupt signing or key operations.
+  }
+}
+
 // Initialize extension
 chrome.runtime.onInstalled.addListener(async () => {
   console.log('[Podkey] Extension installed');
@@ -45,7 +71,17 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 
   await clearSolidHostTrust();
+  await updateActionBadge();
 });
+
+chrome.runtime.onStartup?.addListener(() => { updateActionBadge(); });
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if ((area === 'session' && 'podkey_private_key' in changes) ||
+      (area === 'local' && ('podkey_vault' in changes || 'podkey_passkey' in changes))) {
+    updateActionBadge();
+  }
+});
+updateActionBadge();
 
 // Up to 0.0.11, signing in to a well-known Solid host also added it to Trusted
 // sites, which let pages on that host use the key. Those entries cannot be told
@@ -66,9 +102,9 @@ const pendingApprovals = new Map();
 
 // Handle messages from content scripts and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Handle signing approval responses from the approve popup
+  // Handle signing approval responses from the approve popup (extension UI only)
   if (message.type === 'APPROVE_SIGNING') {
-    if (!isExtensionUiSender(sender)) return; // only the approval window answers a prompt
+    if (!isExtensionUiSender(sender)) return;
     const resolve = pendingApprovals.get(message.requestId);
     if (resolve) {
       pendingApprovals.delete(message.requestId);
@@ -342,6 +378,7 @@ function openUnlockPopup () {
  * Get public key with user permission
  */
 async function handleGetPublicKey (origin, _sender) {
+  if (!origin) throw new Error('Missing origin');
   // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
   await ensureUnlocked();
 
@@ -372,6 +409,7 @@ async function handleGetPublicKey (origin, _sender) {
  * Sign event with user permission
  */
 async function handleSignEvent (event, origin, _sender) {
+  if (!origin) throw new Error('Missing origin');
   // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
   await ensureUnlocked();
 
@@ -437,6 +475,7 @@ async function handleSignEvent (event, origin, _sender) {
  * @returns {Promise<{privateKey: string, publicKey: string}>}
  */
 async function resolveKeypairForEncryption (origin, action) {
+  if (!origin) throw new Error('Missing origin');
   // Require an unlocked key (locked vault -> opens unlock UI; no key -> setup).
   await ensureUnlocked();
 
@@ -498,6 +537,7 @@ async function handleGenerateKeypair (passphrase) {
     const keypair = await generateKeypair();
     await createVault(keypair.privateKey, passphrase);     // encrypted at rest
     await storeKeypair(keypair.privateKey, keypair.publicKey); // unlocked session
+    await updateActionBadge();
     if (DEBUG) console.log('[Podkey] Keypair generated, sealed, and unlocked');
 
     return {
@@ -525,6 +565,7 @@ async function handleImportKeypair (privateKey, passphrase) {
 
   await createVault(hexKey, passphrase);     // encrypted at rest (validates passphrase)
   await storeKeypair(hexKey, publicKey);     // unlocked session
+  await updateActionBadge();
 
   if (DEBUG) console.log('[Podkey] Keypair imported and sealed');
 
@@ -542,6 +583,7 @@ async function handleUnlockVault (passphrase) {
   const privateKey = await unlockVault(passphrase);   // throws on wrong passphrase
   const publicKey = getPublicKey(privateKey);
   await storeKeypair(privateKey, publicKey);          // populate session cache
+  await updateActionBadge();
 
   if (DEBUG) console.log('[Podkey] Vault unlocked');
 
@@ -559,6 +601,7 @@ async function handleSetSessionKey (privateKey) {
     throw new Error('Passkey produced a different identity');
   }
   await storeKeypair(hexKey, publicKey);
+  await updateActionBadge();
   return { state: 'unlocked', exists: true, publicKey, did: `did:nostr:${publicKey}` };
 }
 
@@ -567,6 +610,7 @@ async function handleSetSessionKey (privateKey) {
  */
 async function handleLockVault () {
   await clearSessionKey();
+  await updateActionBadge();
   if (DEBUG) console.log('[Podkey] Vault locked');
   return { ok: true };
 }

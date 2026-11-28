@@ -43,10 +43,11 @@ function makeArea (store) {
 const stores = { local: {}, session: {} };
 const windowsCreated = [];
 const captured = { onMessage: null };
+const EXT_ID = 'podkeyconsenttestid';
 
 global.chrome = {
   runtime: {
-    id: 'podkey-test',
+    id: EXT_ID,
     onInstalled: { addListener: () => {} },
     onMessage: { addListener: (fn) => { captured.onMessage = fn; } },
     lastError: null
@@ -80,8 +81,8 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 // The background takes the asking page from Chrome's sender, so each test
 // message's `origin` becomes the sender's origin (top frame), as a content
 // script on that page would report it.
-const pageSender = (origin) => ({ id: 'podkey-test', origin, url: `${origin}/`, frameId: 0 });
-const EXT_UI_SENDER = { id: 'podkey-test', url: 'chrome-extension://podkey-test/popup/approve.html' };
+const pageSender = (origin) => ({ id: EXT_ID, origin, url: `${origin}/`, frameId: 0 });
+const EXT_UI_SENDER = { id: EXT_ID, url: `chrome-extension://${EXT_ID}/popup/approve.html` };
 
 function send (message, sender = pageSender(message.origin)) {
   return new Promise((resolve) => { onMessage(message, sender, resolve); });
