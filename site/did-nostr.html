@@ -236,8 +236,10 @@ Authorization: Nostr &lt;base64(JSON event)&gt;</code></pre>
       <li>A <code>did:nostr</code> is a stable global identifier by design; every origin the user consents to
           learns the same pubkey and can correlate on it. This inherits the method specification's
           correlation caveats.</li>
-      <li>Podkey itself makes no network requests and emits nothing without a page asking; disclosure is
-          always the result of a user-approved capability call.</li>
+      <li>Podkey itself emits nothing without a page asking; disclosure is always the result of a
+          user-approved capability call. Its only requests of its own are the opt-in sidechain spend
+          lookups (public Nostr relays and the chain's mirror), which are off by default and carry
+          no key material.</li>
       <li>NIP-98 tokens contain the exact URL being authenticated; servers holding logs of them hold a
           signed browsing trace for that origin. Verifiers <span class="rfc">should</span> retain tokens no
           longer than replay-checking requires.</li>

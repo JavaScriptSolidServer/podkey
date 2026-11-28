@@ -47,7 +47,7 @@
   </header>
 
   <h1>Privacy Policy</h1>
-  <div class="date">Last updated: 2026-06-16</div>
+  <div class="date">Last updated: 2026-11-28</div>
   <p>Podkey is a browser extension that holds a Nostr/<a href="https://nostrcg.github.io/did-nostr/">did:nostr</a>
      key on your device and uses it to sign Nostr events (<a href="https://github.com/nostr-protocol/nips/blob/master/07.md">NIP-07</a>)
      and to authenticate to <a href="https://solidproject.org">Solid</a> pods over
@@ -56,32 +56,49 @@
      accounts, and no analytics.</p>
 
   <h2>What Podkey stores, and where</h2>
-  <p class="muted">All data is stored locally in the browser's extension storage. Nothing is sent to the Podkey developers or any third party.</p>
+  <p class="muted">All data is stored locally in the browser's extension storage. Nothing is sent to the Podkey developers. Nothing is sent to anyone else unless you turn on <a href="#sidechain">sidechain spends</a>.</p>
   <table>
     <tr><th>Data</th><th>Where</th><th>Notes</th></tr>
-    <tr><td>Private key</td><td><code>storage.local</code>, encrypted</td><td>Stored only as an AES-256-GCM ciphertext, wrapped by a scrypt key derived from your passphrase. The plaintext key is never written to disk.</td></tr>
+    <tr><td>Private key</td><td><code>storage.local</code>, encrypted</td><td>Stored only as an AES-256-GCM ciphertext, wrapped by a scrypt key derived from your passphrase. The plaintext key is never written to disk. Older versions stored it in plaintext; if one of those is still present, Podkey offers to seal it into this form and then deletes the plaintext.</td></tr>
     <tr><td>Private key (unlocked)</td><td><code>storage.session</code>, in-memory</td><td>After you unlock, the decrypted key is held in memory for the browser session, then cleared when the browser closes.</td></tr>
     <tr><td>Public key</td><td><code>storage.local</code></td><td>Your <code>did:nostr</code> identity. Not secret.</td></tr>
     <tr><td>Trusted origins</td><td><code>storage.local</code></td><td>Sites you approved to sign without re-prompting, plus an optional per-site auto-sign preference. Revocable from the popup.</td></tr>
+    <tr><td>Disabled sites</td><td><code>storage.local</code></td><td>Sites where you switched Podkey off, so it neither provides <code>window.nostr</code> nor signs there.</td></tr>
+    <tr><td>Passkey configuration</td><td><code>storage.local</code></td><td>Only if you unlock with a passkey: the credential ID, transports and salts it needs, and, when the passkey wraps an existing key, that key as ciphertext. The passkey secret stays in your authenticator.</td></tr>
+    <tr><td>Sidechain settings</td><td><code>storage.local</code></td><td>Whether spends are on and, for each chain you have used, its identifier, the signer public key Podkey settled on the first time (the "pin") and when.</td></tr>
+    <tr><td>Cached chain state</td><td><code>storage.local</code></td><td>For each chain used, the block headers and checks already validated, so the next spend reads only newer blocks. Public chain data, no secrets.</td></tr>
   </table>
+  <p class="muted">Turning sidechain spends off, or forgetting a chain, deletes its pin and cached state.</p>
   <p>There is <strong>no telemetry, no tracking, no advertising identifiers, and no remote logging</strong>. Podkey collects none of your browsing history or page content.</p>
 
   <h2>How your key is used</h2>
   <ul>
     <li>Signing (NIP-07), NIP-44 encryption, and Solid authentication (NIP-98) happen entirely inside the extension's background service worker. The raw private key is never exposed to web pages: the page receives only the resulting signature, ciphertext/plaintext, or <code>Authorization</code> header.</li>
     <li>A site you have not approved triggers a consent prompt on its first request; closing it, or a 60-second timeout, denies it.</li>
-    <li>Podkey makes <strong>no network requests of its own</strong>. A NIP-98 <code>Authorization</code> header is attached only to requests <em>you</em> initiate to a server you have trusted; the data goes to that server, under your control, not to Podkey.</li>
+    <li>Apart from the opt-in sidechain feature below, Podkey makes <strong>no network requests of its own</strong>. A NIP-98 <code>Authorization</code> header is attached only to requests <em>you</em> initiate to a server you have trusted; the data goes to that server, under your control, not to Podkey.</li>
+    <li>The key locks automatically after 30 minutes without use and when the screen locks, and exporting it needs your passphrase again. You can also turn Podkey off for a single site from the popup.</li>
   </ul>
+
+  <h2 id="sidechain">Sidechain spends (opt-in)</h2>
+  <p>Sidechain spends are <strong>off by default</strong>. A site can ask you to approve one only after you turn them on, in the popup's settings or from the spend window. While they are off, none of this happens.</p>
+  <p>When you review a spend, Podkey looks up the chain it belongs to. That is the only time it opens connections of its own:</p>
+  <ul>
+    <li><strong>Public Nostr relays.</strong> The spend window opens WebSocket connections to <code>wss://nos.lol</code>, <code>wss://relay.damus.io</code>, <code>wss://relay.primal.net</code>, <code>wss://nostr.mom</code> and <code>wss://nostr.oxtr.dev</code> and asks each for the chain's latest signed announcement (a Nostr event of kind 33333 tagged with the chain identifier), and for the profile names (kind 0 events) of the public keys the spend pays or involves, so the window can show a name instead of a bare key. Each relay learns your <strong>IP address</strong>, the <strong>chain identifier</strong> you are looking up, the <strong>public keys under review</strong>, and when.</li>
+    <li><strong>The chain's mirror.</strong> The announcement names a mirror URL. Podkey fetches <code>chain.json</code>, <code>blocks.json</code> and byte ranges of <code>blocks.dat</code> from it to check the chain before you sign. That host learns your <strong>IP address</strong>, which chain you are reading and the block ranges you ask for. The chain's announcement chooses the host, not Podkey, so it differs from chain to chain.</li>
+  </ul>
+  <p>These requests carry <strong>no private key, no passphrase and no page content</strong>. Signing a spend happens on your device; if you approve one, the signed result goes back to the page that asked, and any broadcast is that page's doing, not Podkey's. Podkey runs the verification code it ships with; nothing is downloaded and executed. Relays and mirrors are third parties with their own policies, and Podkey cannot see or control what they keep.</p>
 
   <h2>Permissions, and why</h2>
   <ul>
-    <li><code>storage</code>: to keep the encrypted key, your public key, and your trusted sites locally.</li>
+    <li><code>storage</code>: to keep the encrypted key, your public key, your trusted and disabled sites, passkey configuration and sidechain settings locally.</li>
+    <li><code>scripting</code>: to register the page scripts (the <code>window.nostr</code> provider and the NIP-98 helper) at run time, which is also how Podkey stays off sites you have disabled.</li>
+    <li><code>idle</code> and <code>alarms</code>: to lock the key after 30 minutes without use and when the screen locks. They read no page or browsing data.</li>
     <li><strong>Host access (<code>&lt;all_urls&gt;</code>)</strong>: as a NIP-07 signer, Podkey injects a <code>window.nostr</code> provider into pages and, for trusted sites, attaches NIP-98 auth to your own requests. Podkey <strong>does not read, collect, or transmit page content or browsing history</strong>; host access is used solely to expose the signer and to intercept auth for origins you explicitly approved.</li>
   </ul>
 
   <h2>Data sharing and retention</h2>
   <ul>
-    <li>Podkey <strong>does not sell or share</strong> any data. No data broker, no third-party processor, no off-device transfer of your key or activity.</li>
+    <li>Podkey <strong>does not sell or share</strong> any data. No data broker, no third-party processor, no off-device transfer of your key or activity. The only off-device requests are the opt-in relay and mirror lookups above, made from your browser straight to those hosts.</li>
     <li>All data stays on your device until you delete it. Removing the extension, or "Forget key" in the popup, erases the stored vault, public key, and trusted sites.</li>
   </ul>
   <div class="note">Back up your private key before forgetting it or uninstalling. Without a backup it cannot be recovered.</div>
@@ -90,7 +107,8 @@
   <ul>
     <li>Unlock / lock your key on demand from the popup.</li>
     <li>Review and revoke trusted sites at any time.</li>
-    <li>Export your private key (after unlocking) to back it up.</li>
+    <li>Export your private key (after unlocking, and entering your passphrase) to back it up.</li>
+    <li>Turn Podkey off for any site, and turn sidechain spends on or off.</li>
     <li>Forget the key entirely to start over.</li>
   </ul>
 
