@@ -75,12 +75,12 @@
   <ul>
     <li>Signing (NIP-07), NIP-44 encryption, and Solid authentication (NIP-98) happen entirely inside the extension's background service worker. The raw private key is never exposed to web pages: the page receives only the resulting signature, ciphertext/plaintext, or <code>Authorization</code> header.</li>
     <li>A site you have not approved triggers a consent prompt on its first request; closing it, or a 60-second timeout, denies it.</li>
-    <li>Apart from the opt-in sidechain feature below, Podkey makes <strong>no network requests of its own</strong>. A NIP-98 <code>Authorization</code> header is attached only to requests <em>you</em> initiate to a server you have trusted; the data goes to that server, under your control, not to Podkey.</li>
-    <li>The key locks automatically after 30 minutes without use and when the screen locks, and exporting it needs your passphrase again. You can also turn Podkey off for a single site from the popup.</li>
+    <li>Apart from the opt-in sidechain feature below, Podkey makes <strong>no network requests of its own</strong>. A NIP-98 <code>Authorization</code> header is attached only to requests made by a site you have approved, to a server you have trusted or to one of the well-known Solid hosts (<code>solidcommunity.net</code>, <code>solid.social</code>, <code>inrupt.net</code>, <code>solidweb.org</code>), and only with auto-sign turned on; the data goes to that server, not to Podkey.</li>
+    <li>The key locks automatically after 30 minutes without use and when the screen locks, and exporting it needs your passphrase again (or your passkey, if the key is derived from one). You can also turn Podkey off for a single site from the popup.</li>
   </ul>
 
   <h2 id="sidechain">Sidechain spends (opt-in)</h2>
-  <p>Sidechain spends are <strong>off by default</strong>. A site can ask you to approve one only after you turn them on, in the popup's settings or from the spend window. While they are off, none of this happens.</p>
+  <p>Sidechain spends are <strong>off by default</strong>. A site can ask you to approve one only after you turn them on in the popup's settings. While they are off, none of this happens.</p>
   <p>When you review a spend, Podkey looks up the chain it belongs to. That is the only time it opens connections of its own:</p>
   <ul>
     <li><strong>Public Nostr relays.</strong> The spend window opens WebSocket connections to <code>wss://nos.lol</code>, <code>wss://relay.damus.io</code>, <code>wss://relay.primal.net</code>, <code>wss://nostr.mom</code> and <code>wss://nostr.oxtr.dev</code> and asks each for the chain's latest signed announcement (a Nostr event of kind 33333 tagged with the chain identifier), and for the profile names (kind 0 events) of the public keys the spend pays or involves, so the window can show a name instead of a bare key. Each relay learns your <strong>IP address</strong>, the <strong>chain identifier</strong> you are looking up, the <strong>public keys under review</strong>, and when.</li>

@@ -355,7 +355,7 @@ async function handleMessage (message, sender) {
       return await handleNip44Decrypt(message.pubkey, message.ciphertext, origin);
 
     case 'SIDESTR_SIGN_TRANSACTION':
-      return await runExclusive(origin, () => spends.request({ chain: message.chain, tx: message.tx }, origin));
+      return await spends.request({ chain: message.chain, tx: message.tx }, origin);
 
     case 'SIDESTR_REQUEST':
       return spends.describe(message.id);
@@ -527,6 +527,7 @@ async function askConsent (origin, action, eventPreview, options) {
  * person confirms. See src/sidestr/spends.js.
  */
 const spends = createSpends({
+  exclusive: (origin, run) => runExclusive(origin, run),
   // A locked Podkey opens its unlock window only for a site the person trusts;
   // any other site is told to ask again once Podkey is unlocked.
   ensureUnlocked: async (origin) => {
@@ -860,6 +861,9 @@ async function handleUnlockVault (passphrase) {
   const privateKey = await unlockVault(passphrase);   // throws on wrong passphrase
   const publicKey = getPublicKey(privateKey);
   await storeKeypair(privateKey, publicKey);          // populate session cache
+  // An unencrypted copy of the key this vault just gave up is spare. A
+  // different key is never ours to delete: it waits to be exported or sealed.
+  if ((await getLegacyPlaintextKey()) === privateKey) await removeLegacyPlaintextKey();
   armIdleTimer();
   await updateActionBadge();
   await pushPageStates();

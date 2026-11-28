@@ -45,17 +45,19 @@ remote logging.** Podkey collects none of your browsing history or page content.
   Closing the prompt, or a 60-second timeout, denies it.
 - Apart from the opt-in sidechain feature below, Podkey makes **no network
   requests of its own.** A NIP-98 `Authorization` header is attached only to
-  requests **you** initiate to a Solid/Nostr server you have trusted; the data
-  goes to that server, under your control, not to Podkey.
+  requests made by a site you have approved, to a server you have trusted or
+  to one of the well-known Solid hosts (`solidcommunity.net`, `solid.social`,
+  `inrupt.net`, `solidweb.org`), and only with auto-sign turned on; the data
+  goes to that server, not to Podkey.
 - The key is locked automatically after 30 minutes without use, and when the
-  screen locks, and exporting it needs your passphrase again. You can also turn
+  screen locks, and exporting it needs your passphrase again (or your passkey,
+  if the key is derived from one). You can also turn
   Podkey off for a single site from the popup.
 
 ## Sidechain spends (opt-in)
 
 Sidechain spends are **off by default**. A site can ask you to approve a
-sidechain spend only after you turn them on, in the popup's settings or from the
-spend window. While they are off, none of what follows happens.
+sidechain spend only after you turn them on in the popup's settings. While they are off, none of what follows happens.
 
 When you review a spend, Podkey looks up the chain it belongs to. That is the
 only time it opens connections of its own:

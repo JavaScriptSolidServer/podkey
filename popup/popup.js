@@ -193,13 +193,15 @@ async function checkKeypairStatus () {
     const response = await chrome.runtime.sendMessage({ type: 'GET_KEYPAIR_STATUS' });
     if (DEBUG) console.log('[Podkey Popup] Keypair status response:', response);
 
-    // A key an older Podkey left unencrypted comes first: whatever else is
-    // true, the person has to export or seal it before it is lost or left on disk.
-    if (response.legacyPlaintextKey) {
+    const state = response.state || (response.exists ? 'unlocked' : 'none');
+    // A key an older Podkey left unencrypted, and nothing else: the person has
+    // to export or seal it before it is lost or left on disk. Where a vault or
+    // passkey identity exists the screen is not shown, because its only way out
+    // deletes those too.
+    if (response.legacyPlaintextKey && state === 'none') {
       showLegacyScreen(response);
       return;
     }
-    const state = response.state || (response.exists ? 'unlocked' : 'none');
     if (state === 'unlocked') {
       await showMainScreen(response);
     } else if (state === 'locked') {

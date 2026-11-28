@@ -513,6 +513,20 @@ describe('legacy plaintext key', () => {
     assert.deepEqual([none.state, none.legacyPlaintextKey], ['none', true]);
   });
 
+  it('is dropped when the vault unlocks to the same key, and only then', async () => {
+    stores.local.podkey_private_key = keypair.privateKey;
+    await send({ type: 'IMPORT_KEYPAIR', privateKey: keypair.privateKey, passphrase: PASS }, UI);
+    assert.equal(stores.local.podkey_private_key, keypair.privateKey, 'sealing a vault is not yet proof it opens');
+    await send({ type: 'UNLOCK_VAULT', passphrase: PASS }, UI);
+    assert.equal('podkey_private_key' in stores.local, false, 'the vault gave up this very key');
+
+    const other = await generateKeypair();
+    stores.local.podkey_private_key = other.privateKey;
+    await send({ type: 'UNLOCK_VAULT', passphrase: PASS }, UI);
+    assert.equal(stores.local.podkey_private_key, other.privateKey, 'a different key is left alone');
+    delete stores.local.podkey_private_key;
+  });
+
   it('survives generating, importing and unlocking until it is sealed', async () => {
     stores.local.podkey_private_key = keypair.privateKey;
     await send({ type: 'GENERATE_KEYPAIR', passphrase: PASS }, UI);

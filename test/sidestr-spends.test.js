@@ -134,6 +134,13 @@ describe('sidestr spends', () => {
     await assert.rejects(() => spends.request(REQ, 'https://x.example'), (e) => e.code === 'unsupported');
   });
 
+  it('refuses at once without taking a turn in the site\'s prompt queue', async () => {
+    const turns = [];
+    const spends = createSpends({ storage: null, exclusive: (origin, run) => { turns.push(origin); return run(); }, ensureUnlocked: async () => {}, getKeypair: async () => ({ publicKey: PUB }), signSighashes: () => [], openWindow: async () => 1 });
+    await assert.rejects(spends.request(REQ, 'https://shop.test'), (e) => e.code === 'unsupported');
+    assert.deepEqual(turns, []);
+  });
+
   it('allows one pending spend per origin, even for requests fired together', async () => {
     const h = harness();
     const first = h.spends.request(REQ, 'https://a.example');

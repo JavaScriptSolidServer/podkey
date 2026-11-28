@@ -25,7 +25,7 @@ export const SPEND_WINDOW_MS = 4 * 60 * 1000;
 /** At most this many inputs are signed in one request. */
 export const MAX_INPUTS = 500;
 
-export function createSpends ({ storage = globalThis.chrome?.storage?.local, ensureUnlocked, getKeypair, signSighashes, openWindow, now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, randomId = () => crypto.randomUUID() }) {
+export function createSpends ({ storage = globalThis.chrome?.storage?.local, ensureUnlocked, getKeypair, signSighashes, openWindow, exclusive = (origin, run) => run(), now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, randomId = () => crypto.randomUUID() }) {
   const pending = new Map(); // id -> { origin, chain, tx, inputs, pub, windowId, signed, settle }
   const busy = new Set(); // origins with a spend in flight, reserved before the first await
 
@@ -45,11 +45,14 @@ export function createSpends ({ storage = globalThis.chrome?.storage?.local, ens
       // fail closed: spends are off unless the settings say they are on
       const enabled = storage ? (await loadSettings(storage)).enabled : false;
       if (!enabled) throw new SpendError('unsupported', "Sidechain spends are turned off in Podkey. Turn them on under Sidechain spends in Podkey's settings, then ask again.");
-      try { await ensureUnlocked(origin); } catch (e) { throw new SpendError('unavailable', e.message); }
-      const keypair = await getKeypair();
-      if (!keypair || !/^[0-9a-f]{64}$/.test(keypair.publicKey ?? '')) throw new SpendError('unavailable', 'No key in Podkey');
-      const id = randomId();
-      return await new Promise((resolve, reject) => {
+      // The refusals above come at once; only a spend that will open a window
+      // takes its turn among the site's other prompts.
+      return await exclusive(origin, async () => {
+        try { await ensureUnlocked(origin); } catch (e) { throw new SpendError('unavailable', e.message); }
+        const keypair = await getKeypair();
+        if (!keypair || !/^[0-9a-f]{64}$/.test(keypair.publicKey ?? '')) throw new SpendError('unavailable', 'No key in Podkey');
+        const id = randomId();
+        return await new Promise((resolve, reject) => {
         const entry = {
           origin, chain: req.chain, tx: req.tx, inputs, pub: keypair.publicKey, windowId: null, signed: false, opened: now(),
           settle: (o) => (o.error ? reject(o.error) : resolve(o.result))
@@ -58,6 +61,7 @@ export function createSpends ({ storage = globalThis.chrome?.storage?.local, ens
         pending.set(id, entry);
         Promise.resolve(openWindow(id)).then((windowId) => { if (pending.has(id)) entry.windowId = windowId ?? null; })
           .catch((e) => settle(id, { error: new SpendError('unavailable', `Could not open the spend window: ${e.message}`) }));
+        });
       });
     } finally {
       busy.delete(origin);

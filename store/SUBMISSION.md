@@ -62,8 +62,8 @@ when the browser closes.
 
 Per-site consent:
 An untrusted site raises a consent prompt on its first request; closing it, or
-a 60-second timeout, denies it. Approving grants per-origin trust you can revoke
-at any time from the popup.
+a 60-second timeout, denies it. You can approve one request, or trust the site,
+which you can revoke at any time from the popup.
 
 Private by design:
 No servers, no accounts, no analytics, and nothing is collected. Sidechain
@@ -102,7 +102,7 @@ only ever see a public key, a signature, a NIP-44 payload, or an auth header.
   > excluded from the registration and gets no script at all.
 
 - **`idle`**
-  > Detects that the screen has locked or the user has been idle, so the
+  > Detects that the screen has locked, so the
   > decrypted key is cleared from memory and Podkey locks itself. Used for
   > nothing else; no page or browsing data is read.
 

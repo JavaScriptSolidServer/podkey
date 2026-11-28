@@ -70,6 +70,9 @@ test('rejects an unrecognised vault format', async () => {
 test('a vault sealed at the earlier N=2^16 still opens', async () => {
   const { readFileSync } = await import('node:fs');
   const old = JSON.parse(readFileSync(new URL('./fixtures/vault-scrypt-n16.json', import.meta.url), 'utf8'));
+  for (const bad of [{ N: 1 << 20 }, { N: 3000 }, { r: 64 }, { p: 16 }, { N: '65536' }]) {
+    await assert.rejects(decryptPrivateKey({ ...old, ...bad }, 'x'), /Unrecognised vault format/, JSON.stringify(bad));
+  }
   assert.equal(old.N, 65536);
   assert.equal(await decryptPrivateKey(old, 'legacy passphrase 2^16'), PRIVKEY);
   await assert.rejects(decryptPrivateKey(old, 'not the passphrase'), /Incorrect passphrase/);

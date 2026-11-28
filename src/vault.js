@@ -91,7 +91,13 @@ export async function decryptPrivateKey (blob, passphrase) {
     throw new Error('Unrecognised vault format');
   }
 
-  const kdf = { N: blob.N, r: blob.r, p: blob.p, dkLen: 32 };
+  // The cost is read from the blob, so bound it: a tampered blob must not be
+  // able to ask for gigabytes of memory or minutes of work on every unlock.
+  const { N, r, p } = blob;
+  if (!Number.isInteger(N) || N < 2 || N > (1 << 18) || (N & (N - 1)) !== 0 || r !== 8 || p !== 1) {
+    throw new Error('Unrecognised vault format');
+  }
+  const kdf = { N, r, p, dkLen: 32, maxmem: 2 ** 29 };
   const key = await aesKey(deriveKeyBytes(passphrase, hexToBytes(blob.salt), kdf), ['decrypt']);
 
   let pt;
