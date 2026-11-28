@@ -9,12 +9,18 @@ import assert from 'node:assert/strict';
 import { createSpends, SPEND_WINDOW_MS } from '../src/sidestr/spends.js';
 
 const PUB = 'a'.repeat(64);
-const REQ = { chain: 'sidestr:dreamlab', tx: '0200' };
+// version, one input (the count is all the background reads of a transaction)
+const REQ = { chain: 'sidestr:dreamlab', tx: '0200000001' + '00'.repeat(40) };
+/** A transaction hex with `n` inputs, as far as the background reads it. */
+const txWith = (n) => `02000000${n < 253 ? n.toString(16).padStart(2, '0') : `fd${(n & 255).toString(16).padStart(2, '0')}${(n >> 8).toString(16).padStart(2, '0')}`}${'00'.repeat(40)}`;
 
-function harness ({ locked = false, key = { publicKey: PUB, privateKey: 'b'.repeat(64) } } = {}) {
+const memoryStorage = (init = {}) => ({ get: async (keys) => Object.fromEntries([].concat(keys).filter((k) => k in init).map((k) => [k, init[k]])), set: async (o) => Object.assign(init, o), remove: async (k) => [].concat(k).forEach((x) => delete init[x]) });
+
+function harness ({ locked = false, enabled = true, storage = memoryStorage(enabled ? { podkey_sidestr: { enabled: true, chains: {} } } : {}), key = { publicKey: PUB, privateKey: 'b'.repeat(64) } } = {}) {
   const timers = []; const opened = []; let n = 0;
   const signed = [];
   const spends = createSpends({
+    storage,
     ensureUnlocked: async () => { if (locked) throw new Error('Podkey is locked'); },
     getKeypair: async () => key,
     signSighashes: (digests, priv) => { signed.push({ digests, priv }); return digests.map(() => 'c'.repeat(128)); },
@@ -111,5 +117,64 @@ describe('sidestr spends', () => {
     await assert.rejects(() => h.spends.signDigests('id-1', []), (e) => e.code === 'invalid');
     h.spends.windowClosed(42);
     await assert.rejects(p);
+  });
+
+  it('fails fast while spends are off: no unlock, no window', async () => {
+    let unlocked = 0;
+    const h = harness({ enabled: false });
+    const again = createSpends({ storage: memoryStorage(), ensureUnlocked: async () => { unlocked++; }, getKeypair: async () => ({ publicKey: PUB }), signSighashes: () => [], openWindow: async () => { h.opened.push('x'); return 1; } });
+    await assert.rejects(() => h.spends.request(REQ, 'https://x.example'), (e) => e.code === 'unsupported' && /settings/.test(e.message));
+    await assert.rejects(() => again.request(REQ, 'https://x.example'), (e) => e.code === 'unsupported');
+    assert.equal(unlocked, 0);
+    assert.equal(h.opened.length, 0);
+  });
+
+  it('fails closed when there is no storage at all', async () => {
+    const spends = createSpends({ storage: null, ensureUnlocked: async () => {}, getKeypair: async () => ({ publicKey: PUB }), signSighashes: () => [], openWindow: async () => 1 });
+    await assert.rejects(() => spends.request(REQ, 'https://x.example'), (e) => e.code === 'unsupported');
+  });
+
+  it('allows one pending spend per origin, even for requests fired together', async () => {
+    const h = harness();
+    const first = h.spends.request(REQ, 'https://a.example');
+    const second = h.spends.request(REQ, 'https://a.example');
+    const other = h.spends.request(REQ, 'https://b.example');
+    await assert.rejects(second, (e) => e.code === 'unavailable' && /already open/.test(e.message));
+    await h.tick();
+    assert.equal(h.opened.length, 2, 'a.example and b.example, not a second window for a.example');
+    h.spends.done('id-1', { error: { code: 'rejected' } });
+    await assert.rejects(first, (e) => e.code === 'rejected');
+    // the origin is free again once its spend settled
+    const third = h.spends.request(REQ, 'https://a.example');
+    await h.tick();
+    assert.equal(h.opened.length, 3);
+    h.spends.windowClosed(42);
+    await assert.rejects(third);
+    await assert.rejects(other);
+  });
+
+  it('releases the origin after a request that failed early', async () => {
+    const h = harness({ locked: true });
+    await assert.rejects(() => h.spends.request(REQ, 'https://a.example'), (e) => e.code === 'unavailable');
+    await assert.rejects(() => h.spends.request(REQ, 'https://a.example'), (e) => e.code === 'unavailable' && /locked/.test(e.message));
+  });
+
+  it('signs only as many digests as the transaction has inputs', async () => {
+    const h = harness();
+    const p = h.spends.request({ chain: REQ.chain, tx: txWith(3) }, 'https://x.example');
+    await h.tick();
+    const d = 'd'.repeat(64);
+    await assert.rejects(() => h.spends.signDigests('id-1', [d]), (e) => e.code === 'invalid');
+    await assert.rejects(() => h.spends.signDigests('id-1', [d, d, d, d]), (e) => e.code === 'invalid');
+    assert.equal(h.signed.length, 0);
+    assert.equal((await h.spends.signDigests('id-1', [d, d, d])).signatures.length, 3);
+    h.spends.windowClosed(42);
+    await assert.rejects(p);
+  });
+
+  it('refuses a transaction whose input count cannot be read', async () => {
+    const h = harness();
+    await assert.rejects(() => h.spends.request({ chain: REQ.chain, tx: '0200' }, 'https://x.example'), (e) => e.code === 'invalid');
+    assert.equal(h.opened.length, 0);
   });
 });

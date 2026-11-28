@@ -15,6 +15,8 @@
 
 import { hexToNpub } from '../keyformat.js';
 import { SpendError } from './request.js';
+import { NOBLE_BACKENDS } from './backends.js';
+import { checkMirrorUrl } from './mirror.js';
 
 export { CODES, SpendError, checkRequest, MAX_TX_HEX } from './request.js';
 
@@ -27,10 +29,14 @@ export const RELAYS = ['wss://nos.lol', 'wss://relay.damus.io', 'wss://relay.pri
 /**
  * Load the vendored engine. `base` is the vendor/sidestr/ directory as a URL
  * (the extension's own files in the spend window, file: URLs in tests).
+ *
+ * The engine's own SHA-256 and signature verification are replaced by
+ * `backends` (@noble by default) before anything uses them. The window is the
+ * only place the engine is loaded; the service worker never loads it.
  */
-export async function loadLib (base = new URL('../../vendor/sidestr/', import.meta.url)) {
+export async function loadLib (base = new URL('../../vendor/sidestr/', import.meta.url), backends = NOBLE_BACKENDS) {
   const at = (p) => new URL(p, base).href;
-  const [explorer, announce, txsign, records, assets, parents, nostr, secp] = await Promise.all([
+  const [explorer, announce, txsign, records, assets, parents, nostr, secp, hash] = await Promise.all([
     import(at('explorer/explorer.mjs')),
     import(at('spec/siding/lib/announce.mjs')),
     import(at('spec/siding/lib/txsign.mjs')),
@@ -38,9 +44,50 @@ export async function loadLib (base = new URL('../../vendor/sidestr/', import.me
     import(at('spec/siding/lib/overlays/assets.mjs')),
     import(at('spec/siding/lib/parents.mjs')),
     import(at('schema/codec/nostr.js')),
-    import(at('schema/codec/secp256k1.js'))
+    import(at('schema/codec/secp256k1.js')),
+    import(at('schema/codec/hash.js'))
   ]);
-  return { explorer, announce, txsign, records, assets, parents, nostr, secp };
+  hash.setSha256Backend(backends.sha256);
+  secp.setVerifyBackend({ schnorr: backends.schnorrVerify, ecdsa: backends.ecdsaVerify });
+  return { explorer, announce, txsign, records, assets, parents, nostr, secp, hash };
+}
+
+/**
+ * Characters that make text lie about what it says: controls, the bidi
+ * overrides, embeddings and isolates, zero-width and invisible marks, line
+ * and paragraph separators, and the byte-order mark.
+ */
+// eslint-disable-next-line no-control-regex
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+
+/** Text from a page, a record or a profile, safe to show: hidden characters stripped, trimmed, at most `max` characters. */
+export function cleanText (text, max = 200) {
+  const s = String(text ?? '').replace(HIDDEN, '').trim();
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/** The outputs listed under "Sending": everything but change and a record that carries no sats. */
+export const sendingOutputs = (outputs) => outputs.filter((o) => o.kind !== 'change' && !(o.kind === 'asset-record' && o.value === 0));
+
+/** A record output as the details pane lists it: its text, then the sats it carries (those burn). */
+export const recordLine = (o) => `${cleanText(o.text)} · ${o.value.toLocaleString('en-GB')} sat${o.value === 1 ? '' : 's'}`;
+
+/** The line shown under a payee's key for the name that key's profile gives itself, or null. Never the headline. */
+export const selfChosenName = (name) => {
+  const n = cleanText(name, 48);
+  return n ? `Calls itself “${n}” (self-chosen, not checked)` : null;
+};
+
+/**
+ * Whether an announcement's claimed tip is backed by a header Podkey read
+ * itself: the mirror must have reached that height and its header there must be
+ * the last one the signer announced. Used on a chain's first spend, where the
+ * announcement alone decides which signer Podkey pins.
+ */
+export function tipBacked (announced, ex) {
+  const last = announced?.headersHex?.[announced.headersHex.length - 1];
+  const mine = ex.tip().height === announced?.tip ? ex.headerHex(announced.tip) : null;
+  return Boolean(last && mine && mine.toLowerCase() === last.toLowerCase());
 }
 
 /**
@@ -59,7 +106,9 @@ export async function openChain ({ lib, chainId, pinned = null, relays = RELAYS,
   onProgress(`Asking ${relays.length} relays where ${chainId} is`);
   let found;
   try {
-    found = await announce.findChain({ relays, chainId, verify, signer: pinned ?? undefined, ...(fetchJson ? { fetchJson } : {}) });
+    // every mirror the announcement names is checked before it is fetched; a bad one is skipped
+    const guarded = async (u) => { checkMirrorUrl(u); return fetchJson ? fetchJson(u) : (await fetch(u, { cache: 'no-store', redirect: 'error' })).json(); };
+    found = await announce.findChain({ relays, chainId, verify, signer: pinned ?? undefined, fetchJson: guarded });
   } catch (e) {
     if (pinned) {
       // nothing from the pinned signer: say so plainly if someone else now announces this id
@@ -79,6 +128,7 @@ export async function openChain ({ lib, chainId, pinned = null, relays = RELAYS,
   // With a store the explorer resumes from the state it validated last time and
   // checks only the blocks since; it drops that state itself when the mirror's
   // block at the saved height has another hash (a reset chain).
+  checkMirrorUrl(found.mirror);
   const ex = new explorer.Explorer(found.mirror, { ...(loadJson ? { loadJson } : {}), ...(store ? { store } : {}) });
   try {
     await ex.open();
@@ -92,6 +142,11 @@ export async function openChain ({ lib, chainId, pinned = null, relays = RELAYS,
   const bad = ex.blocks.find((b) => b && b.verdict && b.verdict.ok === false);
   if (bad) throw new SpendError('unavailable', `Block ${bad.height} of ${chainId} failed validation; Podkey will not sign against it.`);
   const tip = ex.tip();
+  // First spend: nobody vouches for this signer yet, so the tip it claims must be a header the mirror has too.
+  // With a pin a mirror that lags is normal and judgeMirror reports it.
+  if (!pinned && !tipBacked(found.tip, ex)) {
+    throw new SpendError('unavailable', `${chainId} is announced at block ${found.tip.tip}, but the mirror ${found.mirror} has no matching block at that height (it is at ${tip.height}). Podkey will not pin a signer it cannot check; try again shortly.`);
+  }
   const judged = announce.judgeMirror({ announced: found.tip, height: tip.height, headerHex: ex.headerHex(tip.height) });
   if (judged.ok === false) throw new SpendError('unavailable', `The mirror contradicts ${chainId}'s signer: ${judged.note}`);
   return { ex, signer: found.tip.pubkey, announced: found.tip, mirror: found.mirror, parent, mirrorNote: judged.note, fromCache: ex.fromCache ?? null };
@@ -232,6 +287,7 @@ export function review ({ ex, lib, view, pub, txHex }) {
     if (spk.startsWith('6a')) {
       const text = records.recordText(spk);
       if (text?.startsWith('pegout:')) return { ...base, kind: 'pegout', text, to: text.slice(7) };
+      // sats in an output nobody can spend are burnt, whatever the output says it is
       if (text && /^(issue|tally|pool):/.test(text)) return { ...base, kind: 'asset-record', text };
       return { ...base, kind: o.value > 0 ? 'burn' : 'record', text };
     }
@@ -249,7 +305,7 @@ export function review ({ ex, lib, view, pub, txHex }) {
   }
   if (!r.ok) warnings.push({ kind: 'breaks', text: `This breaks the asset rule (${r.error}), so everything your coins carry is destroyed.` });
   for (const o of outputs) {
-    if (o.kind === 'burn') warnings.push({ kind: 'burn', text: `Output ${o.vout} burns ${o.value.toLocaleString('en-GB')} sats for good.` });
+    if (o.kind === 'burn' || (o.kind === 'asset-record' && o.value > 0)) warnings.push({ kind: 'burn', text: `Output ${o.vout} burns ${o.value.toLocaleString('en-GB')} sats for good.` });
     if (o.kind === 'pegout') warnings.push({ kind: 'pegout', text: `Output ${o.vout} is a peg-out: ${o.value.toLocaleString('en-GB')} sats burn here and are owed on the parent chain.` });
   }
   // Against the sats sent only when no asset goes with them: an asset rides on a

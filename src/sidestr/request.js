@@ -31,3 +31,23 @@ export function checkRequest ({ chain, tx } = {}) {
   if (!hex || hex.length > MAX_TX_HEX || !HEX.test(hex)) throw new SpendError('invalid', 'tx must be the transaction as hex, at most 200 kB');
   return { chain, tx: hex };
 }
+
+/**
+ * How many inputs a transaction has, read from its hex without the chain
+ * engine (the service worker does not load it): a 4-byte version, an optional
+ * segwit marker and flag (a legacy transaction cannot have zero inputs, so a
+ * 0x00 there is the marker), then the input count as a varint. The spend
+ * window recomputes everything itself; this only bounds how many signatures
+ * it may later ask for. Throws a SpendError when the count cannot be read.
+ */
+export function inputCount (txHex) {
+  const at = (i) => parseInt(txHex.slice(i * 2, i * 2 + 2), 16);
+  let i = 4;
+  if (at(4) === 0x00) i = 6;
+  const first = at(i);
+  let n = first;
+  if (first === 0xfd) n = at(i + 1) + at(i + 2) * 256;
+  else if (first > 0xfd) throw new SpendError('invalid', 'A transaction with that many inputs cannot be signed');
+  if (!Number.isInteger(n) || n < 1) throw new SpendError('invalid', 'A transaction needs inputs');
+  return n;
+}

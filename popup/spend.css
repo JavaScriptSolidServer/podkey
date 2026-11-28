@@ -46,17 +46,31 @@ body {
   margin: 8px 0 10px;
 }
 
-/* ---- Opt-in ---- */
-.opt-in-list {
-  margin: 4px 0 12px;
-  padding-left: 18px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text);
+/* ---- First-spend signer ---- */
+.signer-first {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--warn, #b45309);
+  border-radius: 8px;
 }
 
-.opt-in-list li + li {
-  margin-top: 4px;
+.signer-first code {
+  display: block;
+  font-family: var(--mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.signer-full {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 6px 0 4px;
+}
+
+.signer-hex {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 /* ---- Loading steps ---- */
