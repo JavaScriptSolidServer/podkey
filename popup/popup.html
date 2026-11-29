@@ -585,6 +585,16 @@
           </div>
           <div class="settings-item settings-separated">
             <div class="settings-text">
+              <div class="settings-label" id="autoLockLabel">Auto-lock</div>
+              <div class="settings-desc">Ask for your passphrase again after 30 minutes without use and when the screen locks. Off: Podkey stays unlocked until the browser closes.</div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="autoLockToggle" aria-labelledby="autoLockLabel" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="settings-item settings-separated">
+            <div class="settings-text">
               <div class="settings-label" id="jsonViewerLabel">View JSON pages</div>
               <div class="settings-desc">Show JSON and JSON-LD pages as a readable tree. Off by default.</div>
             </div>

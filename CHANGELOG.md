@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It needs no new permission, reads no storage, makes no network request, and
   is left out of a site Podkey is switched off for. (#48)
 
+## [0.0.14] - 2026-11-29
+
+### Changed
+
+- **Auto-lock is now a setting, and it is off by default.** 0.0.13 locked
+  Podkey after 30 minutes without use and whenever the screen locked, which
+  meant typing the passphrase several times a day. Podkey now stays unlocked
+  until the browser closes or you lock it yourself, as it did before 0.0.13.
+  Turn on **Settings → Auto-lock** to get the 30 minute and screen-lock
+  locking back. Reset with "also clear settings" clears the choice.
+
 ## [0.0.13] - 2026-11-28
 
 ### Added

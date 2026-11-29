@@ -102,12 +102,12 @@ only ever see a public key, a signature, a NIP-44 payload, or an auth header.
   > excluded from the registration and gets no script at all.
 
 - **`idle`**
-  > Detects that the screen has locked, so the
-  > decrypted key is cleared from memory and Podkey locks itself. Used for
-  > nothing else; no page or browsing data is read.
+  > With the optional Auto-lock setting on, detects that the screen has locked,
+  > so the decrypted key is cleared from memory and Podkey locks itself. Used
+  > for nothing else; no page or browsing data is read.
 
 - **`alarms`**
-  > Schedules the auto-lock (30 minutes without use) so it still fires when the
+  > Schedules the optional auto-lock (30 minutes without use) so it still fires when the
   > background service worker has been stopped by the browser.
 
 - **Host permission `<all_urls>`** (the field reviewers scrutinise most)

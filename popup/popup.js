@@ -481,8 +481,9 @@ async function showMainScreen (status) {
     loadSidestrSettings(),
     refreshPasskeySetting(),
     refreshCurrentSiteBar(),
-    chrome.storage.local.get(['podkey_auto_sign', 'podkey_json_viewer']).then(({ podkey_auto_sign: autoSign = false, podkey_json_viewer: jsonViewer = false }) => {
+    chrome.storage.local.get(['podkey_auto_sign', 'podkey_auto_lock', 'podkey_json_viewer']).then(({ podkey_auto_sign: autoSign = false, podkey_auto_lock: autoLock = false, podkey_json_viewer: jsonViewer = false }) => {
       document.getElementById('autoSignToggle').checked = autoSign;
+      document.getElementById('autoLockToggle').checked = autoLock === true;
       document.getElementById('jsonViewerToggle').checked = jsonViewer === true;
     })
   ]);
@@ -719,6 +720,7 @@ function setupEventListeners () {
   // Main screen actions
   document.getElementById('copyBtn').addEventListener('click', handleCopy);
   document.getElementById('autoSignToggle').addEventListener('change', handleAutoSignToggle);
+  document.getElementById('autoLockToggle').addEventListener('change', (event) => chrome.storage.local.set({ podkey_auto_lock: event.target.checked }));
   document.getElementById('jsonViewerToggle').addEventListener('change', handleJsonViewerToggle);
   document.getElementById('sidestrToggle').addEventListener('change', handleSidestrToggle);
   document.getElementById('exportBtn').addEventListener('click', () => showExportScreen());
@@ -1033,7 +1035,7 @@ async function handleConfirmReset () {
   // podkey_private_key is the unencrypted copy older versions left behind
   const localKeys = ['podkey_vault', 'podkey_public_key', 'podkey_private_key', PASSKEY_CONFIG_KEY];
   if (clearSites) {
-    localKeys.push('podkey_trusted_origins', 'podkey_disabled_origins', 'podkey_auto_sign');
+    localKeys.push('podkey_trusted_origins', 'podkey_disabled_origins', 'podkey_auto_sign', 'podkey_auto_lock');
     await sidestrSettings.disable(chrome.storage.local);
   }
   await chrome.storage.local.remove(localKeys);
@@ -1244,6 +1246,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
   if ('podkey_auto_sign' in changes) {
     document.getElementById('autoSignToggle').checked = Boolean(changes.podkey_auto_sign.newValue);
+  }
+  if ('podkey_auto_lock' in changes) {
+    document.getElementById('autoLockToggle').checked = changes.podkey_auto_lock.newValue === true;
   }
   if ('podkey_json_viewer' in changes) {
     document.getElementById('jsonViewerToggle').checked = changes.podkey_json_viewer.newValue === true;
