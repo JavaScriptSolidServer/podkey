@@ -37,6 +37,13 @@ beforeEach(() => {
           if (!registry.has(s.id)) throw new Error(`Nonexistent script ID '${s.id}'`);
           registry.set(s.id, { ...registry.get(s.id), ...s });
         }
+      },
+      unregisterContentScripts: async ({ ids }) => {
+        calls.push('unregister');
+        for (const id of ids) {
+          if (!registry.has(id)) throw new Error(`Nonexistent script ID '${id}'`);
+          registry.delete(id);
+        }
       }
     }
   };
@@ -140,5 +147,76 @@ describe('syncContentScripts when Chrome rejects the patterns', () => {
     }
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1], [[], [], []]);
+  });
+});
+
+describe('syncContentScripts: the optional JSON viewer (#48)', () => {
+  const VIEWER = 'podkey-json-viewer';
+
+  it('is not registered unless switched on', async () => {
+    await syncContentScripts([]);
+    assert.equal(registry.has(VIEWER), false);
+    await syncContentScripts([], {});
+    assert.equal(registry.has(VIEWER), false);
+    await syncContentScripts([], { jsonViewer: false });
+    assert.equal(registry.has(VIEWER), false);
+    // only the boolean true switches it on
+    await syncContentScripts([], { jsonViewer: 'yes' });
+    assert.equal(registry.has(VIEWER), false);
+    assert.equal(registry.size, 3);
+  });
+
+  it('is registered in the isolated world, viewer first and then the line that starts it', async () => {
+    await syncContentScripts([], { jsonViewer: true });
+    assert.equal(registry.size, 4);
+    const viewer = registry.get(VIEWER);
+    assert.equal(viewer.world, 'ISOLATED');
+    assert.deepEqual(viewer.js, ['vendor/json-viewer/json-viewer.js', 'src/json-viewer-start.js']);
+    assert.deepEqual(viewer.matches, ['<all_urls>']);
+    assert.equal(viewer.runAt, 'document_start');
+    assert.equal(viewer.allFrames, false);
+  });
+
+  it('is left out of a switched-off site like the other scripts', async () => {
+    await syncContentScripts(['https://off.example'], { jsonViewer: true });
+    assert.deepEqual(registry.get(VIEWER).excludeMatches, ['https://off.example/*']);
+  });
+
+  it('is unregistered when switched off again, and the three stay', async () => {
+    await syncContentScripts([], { jsonViewer: true });
+    assert.equal(registry.has(VIEWER), true);
+    await syncContentScripts([], { jsonViewer: false });
+    assert.equal(registry.has(VIEWER), false);
+    assert.deepEqual([...registry.keys()].sort(), ['podkey-bridge', 'podkey-interceptor', 'podkey-provider']);
+    assert.ok(calls.includes('unregister'));
+  });
+
+  it('survives overlapping calls that disagree: the last one wins', async () => {
+    await Promise.all([
+      syncContentScripts([], { jsonViewer: true }),
+      syncContentScripts([], { jsonViewer: false }),
+      syncContentScripts([], { jsonViewer: true })
+    ]);
+    assert.equal(registry.has(VIEWER), true);
+    assert.equal(registry.size, 4);
+  });
+
+  it('stays registered when an invalid pattern forces the fall-back', async () => {
+    const real = globalThis.chrome.scripting.updateContentScripts;
+    let failed = false;
+    globalThis.chrome.scripting.registerContentScripts = async (scripts) => {
+      if (!failed && scripts.some((sc) => sc.excludeMatches.length)) { failed = true; throw new Error('Invalid match pattern'); }
+      for (const sc of scripts) registry.set(sc.id, { ...sc });
+    };
+    globalThis.chrome.scripting.updateContentScripts = real;
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      await syncContentScripts(['https://off.example'], { jsonViewer: true });
+    } finally {
+      console.error = quiet;
+    }
+    assert.equal(registry.has(VIEWER), true);
+    assert.deepEqual(registry.get(VIEWER).excludeMatches, []);
   });
 });

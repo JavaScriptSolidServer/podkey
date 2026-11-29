@@ -20,6 +20,7 @@ const STORAGE_KEYS = {
   TRUSTED_ORIGINS: 'podkey_trusted_origins',
   AUTO_SIGN: 'podkey_auto_sign',
   DISABLED_ORIGINS: 'podkey_disabled_origins',
+  JSON_VIEWER: 'podkey_json_viewer',
   PROFILES: 'podkey_profiles',
   CURRENT_PROFILE: 'podkey_current_profile'
 };
@@ -196,6 +197,28 @@ export async function getAutoSign() {
 export async function setAutoSign(enabled) {
   await chrome.storage.local.set({
     [STORAGE_KEYS.AUTO_SIGN]: enabled
+  });
+}
+
+/**
+ * Whether JSON and JSON-LD pages are shown with the bundled viewer (#48).
+ * Off unless the person switches it on in the popup.
+ * @returns {Promise<boolean>}
+ */
+export async function getJsonViewer() {
+  const { [STORAGE_KEYS.JSON_VIEWER]: on = false } =
+    await chrome.storage.local.get([STORAGE_KEYS.JSON_VIEWER]);
+
+  return on === true;
+}
+
+/**
+ * Switch the JSON viewer on or off.
+ * @param {boolean} enabled
+ */
+export async function setJsonViewer(enabled) {
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.JSON_VIEWER]: enabled === true
   });
 }
 

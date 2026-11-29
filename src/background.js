@@ -21,6 +21,7 @@ import {
   removeTrustedOrigin,
   getTrustedOrigins,
   getAutoSign,
+  getJsonViewer,
   getDisabledOrigins,
   setOriginDisabled,
   hasLegacyPlaintextKey,
@@ -97,7 +98,8 @@ async function useKeypair () {
 // Register the content scripts again with the sites that are switched off excluded.
 async function syncScripts () {
   try {
-    await syncContentScripts(Object.keys(await getDisabledOrigins()));
+    const [disabled, jsonViewer] = await Promise.all([getDisabledOrigins(), getJsonViewer()]);
+    await syncContentScripts(Object.keys(disabled), { jsonViewer });
   } catch (e) {
     console.error('[Podkey] Could not update content scripts:', e);
   }
@@ -133,7 +135,7 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
     disarmIdleTimer();
     denyAllPending();
   }
-  if (area === 'local' && 'podkey_disabled_origins' in changes) syncScripts();
+  if (area === 'local' && ('podkey_disabled_origins' in changes || 'podkey_json_viewer' in changes)) syncScripts();
   if ((area === 'session' && 'podkey_private_key' in changes) ||
       (area === 'local' && ['podkey_trusted_origins', 'podkey_auto_sign', 'podkey_disabled_origins', 'podkey_sidestr', 'podkey_sidestr_signers']
         .some((k) => k in changes))) {
