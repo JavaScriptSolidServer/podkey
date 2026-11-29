@@ -49,8 +49,9 @@ remote logging.** Podkey collects none of your browsing history or page content.
   to one of the well-known Solid hosts (`solidcommunity.net`, `solid.social`,
   `inrupt.net`, `solidweb.org`), and only with auto-sign turned on; the data
   goes to that server, not to Podkey.
-- The key is locked automatically after 30 minutes without use, and when the
-  screen locks, and exporting it needs your passphrase again (or your passkey,
+- The key stays unlocked until the browser closes or you lock it. If you turn
+  on Auto-lock in the settings, it is also locked after 30 minutes without use
+  and when the screen locks. Exporting it needs your passphrase again (or your passkey,
   if the key is derived from one). You can also turn
   Podkey off for a single site from the popup.
 
@@ -91,8 +92,9 @@ policies, and Podkey cannot see or control what they keep.
 - **`scripting`**: to register the page scripts (the `window.nostr` provider and
   the NIP-98 helper) at run time, which is also how Podkey stays off sites you
   have disabled.
-- **`idle`** and **`alarms`**: to lock the key after 30 minutes without use and
-  when the screen locks. They read no page or browsing data.
+- **`idle`** and **`alarms`**: for the optional Auto-lock setting, which locks
+  the key after 30 minutes without use and when the screen locks. They read no
+  page or browsing data.
 - **Host access (`<all_urls>`)**: Podkey is a NIP-07 signer, so it injects a
   `window.nostr` provider into pages and, for sites you have trusted, attaches
   NIP-98 auth to your own requests. This requires script access to the pages

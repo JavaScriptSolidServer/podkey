@@ -76,7 +76,7 @@
     <li>Signing (NIP-07), NIP-44 encryption, and Solid authentication (NIP-98) happen entirely inside the extension's background service worker. The raw private key is never exposed to web pages: the page receives only the resulting signature, ciphertext/plaintext, or <code>Authorization</code> header.</li>
     <li>A site you have not approved triggers a consent prompt on its first request; closing it, or a 60-second timeout, denies it.</li>
     <li>Apart from the opt-in sidechain feature below, Podkey makes <strong>no network requests of its own</strong>. A NIP-98 <code>Authorization</code> header is attached only to requests made by a site you have approved, to a server you have trusted or to one of the well-known Solid hosts (<code>solidcommunity.net</code>, <code>solid.social</code>, <code>inrupt.net</code>, <code>solidweb.org</code>), and only with auto-sign turned on; the data goes to that server, not to Podkey.</li>
-    <li>The key locks automatically after 30 minutes without use and when the screen locks, and exporting it needs your passphrase again (or your passkey, if the key is derived from one). You can also turn Podkey off for a single site from the popup.</li>
+    <li>The key stays unlocked until the browser closes or you lock it; with Auto-lock turned on in the settings it also locks after 30 minutes without use and when the screen locks. Exporting it needs your passphrase again (or your passkey, if the key is derived from one). You can also turn Podkey off for a single site from the popup.</li>
   </ul>
 
   <h2 id="sidechain">Sidechain spends (opt-in)</h2>
@@ -92,7 +92,7 @@
   <ul>
     <li><code>storage</code>: to keep the encrypted key, your public key, your trusted and disabled sites, passkey configuration and sidechain settings locally.</li>
     <li><code>scripting</code>: to register the page scripts (the <code>window.nostr</code> provider and the NIP-98 helper) at run time, which is also how Podkey stays off sites you have disabled.</li>
-    <li><code>idle</code> and <code>alarms</code>: to lock the key after 30 minutes without use and when the screen locks. They read no page or browsing data.</li>
+    <li><code>idle</code> and <code>alarms</code>: for the optional Auto-lock setting, which locks the key after 30 minutes without use and when the screen locks. They read no page or browsing data.</li>
     <li><strong>Host access (<code>&lt;all_urls&gt;</code>)</strong>: as a NIP-07 signer, Podkey injects a <code>window.nostr</code> provider into pages and, for trusted sites, attaches NIP-98 auth to your own requests. Podkey <strong>does not read, collect, or transmit page content or browsing history</strong>; host access is used solely to expose the signer and to intercept auth for origins you explicitly approved.</li>
   </ul>
 

@@ -75,11 +75,24 @@ try {
   // Non-fatal: the records stay protected by the vault's encryption.
 }
 
-// How long the key may sit unused before Podkey locks itself.
+// Auto-lock is the user's choice (Settings → Auto-lock) and is off unless they turn it
+// on: the key then stays unlocked until the browser closes or they lock it by hand.
+// Switched on, Podkey locks when the screen locks and after IDLE_MINUTES without the
+// key being used.
+const AUTO_LOCK_KEY = 'podkey_auto_lock';
 const IDLE_ALARM = 'podkey-idle';
 const IDLE_MINUTES = 30;
 
-function armIdleTimer () {
+async function autoLockOn () {
+  try {
+    return (await chrome.storage.local.get([AUTO_LOCK_KEY]))[AUTO_LOCK_KEY] === true;
+  } catch {
+    return false;
+  }
+}
+
+async function armIdleTimer () {
+  if (!(await autoLockOn())) return disarmIdleTimer();
   try { chrome.alarms?.create?.(IDLE_ALARM, { delayInMinutes: IDLE_MINUTES }); } catch { /* best effort */ }
 }
 
@@ -90,7 +103,7 @@ function disarmIdleTimer () {
 /** The key, for use: reading it counts as use, which restarts the inactivity timer. */
 async function useKeypair () {
   const keypair = await getKeypair();
-  if (keypair) armIdleTimer();
+  if (keypair) await armIdleTimer();
   return keypair;
 }
 
@@ -134,6 +147,10 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
     denyAllPending();
   }
   if (area === 'local' && 'podkey_disabled_origins' in changes) syncScripts();
+  // switching auto-lock on starts the timer for a key that is already unlocked; off stops it
+  if (area === 'local' && AUTO_LOCK_KEY in changes) {
+    getKeypair().then((kp) => (kp ? armIdleTimer() : disarmIdleTimer())).catch(() => {});
+  }
   if ((area === 'session' && 'podkey_private_key' in changes) ||
       (area === 'local' && ['podkey_trusted_origins', 'podkey_auto_sign', 'podkey_disabled_origins', 'podkey_sidestr', 'podkey_sidestr_signers']
         .some((k) => k in changes))) {
@@ -142,9 +159,12 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
 });
 updateActionBadge();
 
-// Lock the moment the screen locks, and after 30 minutes without the key being used.
-chrome.idle?.onStateChanged?.addListener((state) => { if (state === 'locked') lockNow(); });
-chrome.alarms?.onAlarm?.addListener((alarm) => { if (alarm.name === IDLE_ALARM) lockNow(); });
+// With auto-lock on: lock the moment the screen locks, and after 30 minutes without the
+// key being used. The setting is read when the event fires, so an alarm left over from
+// before it was switched off does nothing.
+const lockIfAutoLock = async () => { if (await autoLockOn()) await lockNow(); };
+chrome.idle?.onStateChanged?.addListener((state) => { if (state === 'locked') lockIfAutoLock(); });
+chrome.alarms?.onAlarm?.addListener((alarm) => { if (alarm.name === IDLE_ALARM) lockIfAutoLock(); });
 chrome.tabs?.onRemoved?.addListener((tabId) => { pageStates.delete(tabId); });
 
 // Up to 0.0.11, signing in to a well-known Solid host also added it to Trusted
@@ -811,7 +831,7 @@ async function handleGenerateKeypair (passphrase) {
     const keypair = await generateKeypair();
     await createVault(keypair.privateKey, passphrase);     // encrypted at rest
     await storeKeypair(keypair.privateKey, keypair.publicKey); // unlocked session
-    armIdleTimer();
+    await armIdleTimer();
     await updateActionBadge();
     await pushPageStates();
     if (DEBUG) console.log('[Podkey] Keypair generated, sealed, and unlocked');
@@ -841,7 +861,7 @@ async function handleImportKeypair (privateKey, passphrase) {
 
   await createVault(hexKey, passphrase);     // encrypted at rest (validates passphrase)
   await storeKeypair(hexKey, publicKey);     // unlocked session
-  armIdleTimer();
+  await armIdleTimer();
   await updateActionBadge();
   await pushPageStates();
 
@@ -864,7 +884,7 @@ async function handleUnlockVault (passphrase) {
   // An unencrypted copy of the key this vault just gave up is spare. A
   // different key is never ours to delete: it waits to be exported or sealed.
   if ((await getLegacyPlaintextKey()) === privateKey) await removeLegacyPlaintextKey();
-  armIdleTimer();
+  await armIdleTimer();
   await updateActionBadge();
   await pushPageStates();
 
@@ -884,7 +904,7 @@ async function handleSetSessionKey (privateKey) {
     throw new Error('Passkey produced a different identity');
   }
   await storeKeypair(hexKey, publicKey);
-  armIdleTimer();
+  await armIdleTimer();
   await updateActionBadge();
   await pushPageStates();
   return { state: 'unlocked', exists: true, publicKey, did: `did:nostr:${publicKey}` };
@@ -933,7 +953,7 @@ async function handleSealLegacyKey (passphrase) {
 
   await storeKeypair(privateKey, publicKey);
   await removeLegacyPlaintextKey();
-  armIdleTimer();
+  await armIdleTimer();
   await updateActionBadge();
   await pushPageStates();
   return await handleGetKeypairStatus();

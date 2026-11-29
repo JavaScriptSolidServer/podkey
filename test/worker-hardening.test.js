@@ -417,15 +417,41 @@ describe('consent comes before unlock, and the key after approval', () => {
 });
 
 describe('idle locking', () => {
-  it('locks at once when the screen locks', async () => {
+  const autoLock = (on) => { stores.local.podkey_auto_lock = on; };
+
+  it('is off unless switched on: the screen locking and a stale alarm leave the key alone', async () => {
+    await send({ type: 'SET_SESSION_KEY', privateKey: keypair.privateKey }, UI);
+    assert.equal(alarms.has('podkey-idle'), false, 'no timer is armed');
+    captured.onIdle('locked');
+    await tick();
+    captured.onAlarm({ name: 'podkey-idle' });
+    await tick();
+    assert.ok(stores.session.podkey_private_key);
+    const origin = site();
+    await addTrustedOrigin(origin);
+    await send({ type: 'GET_PUBLIC_KEY' }, pageSender(origin));
+    assert.equal(alarms.has('podkey-idle'), false, 'using the key arms nothing');
+  });
+
+  it('treats only a stored true as on', async () => {
+    autoLock('yes');
+    captured.onIdle('locked');
+    await tick();
+    assert.ok(stores.session.podkey_private_key);
+  });
+
+  it('switched on, locks at once when the screen locks', async () => {
+    autoLock(true);
     captured.onIdle('active');
+    await tick();
     assert.ok(stores.session.podkey_private_key);
     captured.onIdle('locked');
     await tick();
     assert.equal(stores.session.podkey_private_key, undefined);
   });
 
-  it('arms a 30 minute alarm on unlock and on each use of the key, and locks when it fires', async () => {
+  it('switched on, arms a 30 minute alarm on unlock and on each use of the key, and locks when it fires', async () => {
+    autoLock(true);
     await send({ type: 'SET_SESSION_KEY', privateKey: keypair.privateKey }, UI);
     assert.deepEqual(alarms.get('podkey-idle'), { delayInMinutes: 30 });
     alarms.clear();
@@ -441,7 +467,19 @@ describe('idle locking', () => {
     assert.equal(stores.session.podkey_private_key, undefined);
   });
 
+  it('switching it off stops the timer on the next use', async () => {
+    autoLock(true);
+    await send({ type: 'SET_SESSION_KEY', privateKey: keypair.privateKey }, UI);
+    assert.ok(alarms.has('podkey-idle'));
+    autoLock(false);
+    const origin = site();
+    await addTrustedOrigin(origin);
+    await send({ type: 'GET_PUBLIC_KEY' }, pageSender(origin));
+    assert.equal(alarms.has('podkey-idle'), false);
+  });
+
   it('locking clears the timer and denies every open prompt', async () => {
+    autoLock(true);
     const pending = send({ type: 'GET_PUBLIC_KEY' }, pageSender(site()));
     await tick();
     captured.onIdle('locked');
