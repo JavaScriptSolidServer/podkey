@@ -6,8 +6,8 @@
  * A Manifest V3 extension may not run code it fetches from the network, so
  * Podkey carries a pinned copy of the one file it needs:
  *
- *   solid-panes/extension   json-viewer.js: the viewer as one file, generated
- *                           there by tools/kernel.mjs. No patches are applied.
+ *   solid-panes/json   json-viewer.js: the viewer as one sealed file, generated
+ *                      there by tools/kernel.mjs. No patches are applied.
  *
  * PINS.json records the commit and a SHA-256 for the file;
  * test/json-viewer-vendor.test.js checks the tree against it.
@@ -23,8 +23,8 @@ import { fileURLToPath } from 'node:url';
 
 const PIN = {
   name: 'json-viewer',
-  repo: 'https://github.com/solid-panes/extension',
-  commit: '11a2accd27c11a2e1fced99b19afcaf484bee7a2',
+  repo: 'https://github.com/solid-panes/json',
+  commit: '4b7162a52b314cf4502db1129ecb81b88068cacf',
   files: ['json-viewer.js']
 };
 

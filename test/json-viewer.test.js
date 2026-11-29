@@ -21,7 +21,7 @@ describe('vendor/json-viewer', () => {
 
   it('is pinned to one repository and a full commit', () => {
     assert.equal(pins.length, 1);
-    assert.equal(pins[0].repo, 'https://github.com/solid-panes/extension');
+    assert.equal(pins[0].repo, 'https://github.com/solid-panes/json');
     assert.match(pins[0].commit, /^[0-9a-f]{40}$/);
     assert.deepEqual(Object.keys(pins[0].files), ['json-viewer.js']);
   });

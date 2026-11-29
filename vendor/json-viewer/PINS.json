@@ -3,10 +3,10 @@
   "pins": [
     {
       "name": "json-viewer",
-      "repo": "https://github.com/solid-panes/extension",
-      "commit": "11a2accd27c11a2e1fced99b19afcaf484bee7a2",
+      "repo": "https://github.com/solid-panes/json",
+      "commit": "4b7162a52b314cf4502db1129ecb81b88068cacf",
       "files": {
-        "json-viewer.js": "cab20157d2bfb18fca572b680f41b46bb6550a3a3010a81e85428b5b55829e60"
+        "json-viewer.js": "96c264366a36268a8668b183ad14641bcf82fb9015aa947cf84d7e6b2972c0d6"
       }
     }
   ]
