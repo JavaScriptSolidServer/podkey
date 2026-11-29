@@ -481,9 +481,10 @@ async function showMainScreen (status) {
     loadSidestrSettings(),
     refreshPasskeySetting(),
     refreshCurrentSiteBar(),
-    chrome.storage.local.get(['podkey_auto_sign', 'podkey_auto_lock']).then(({ podkey_auto_sign: autoSign = false, podkey_auto_lock: autoLock = false }) => {
+    chrome.storage.local.get(['podkey_auto_sign', 'podkey_auto_lock', 'podkey_json_viewer']).then(({ podkey_auto_sign: autoSign = false, podkey_auto_lock: autoLock = false, podkey_json_viewer: jsonViewer = false }) => {
       document.getElementById('autoSignToggle').checked = autoSign;
       document.getElementById('autoLockToggle').checked = autoLock === true;
+      document.getElementById('jsonViewerToggle').checked = jsonViewer === true;
     })
   ]);
 }
@@ -720,6 +721,7 @@ function setupEventListeners () {
   document.getElementById('copyBtn').addEventListener('click', handleCopy);
   document.getElementById('autoSignToggle').addEventListener('change', handleAutoSignToggle);
   document.getElementById('autoLockToggle').addEventListener('change', (event) => chrome.storage.local.set({ podkey_auto_lock: event.target.checked }));
+  document.getElementById('jsonViewerToggle').addEventListener('change', handleJsonViewerToggle);
   document.getElementById('sidestrToggle').addEventListener('change', handleSidestrToggle);
   document.getElementById('exportBtn').addEventListener('click', () => showExportScreen());
   document.getElementById('settingsExportBtn').addEventListener('click', () => showExportScreen());
@@ -1133,6 +1135,11 @@ async function handleAutoSignToggle (event) {
   await chrome.storage.local.set({ podkey_auto_sign: event.target.checked });
 }
 
+// The worker sees the change and registers or removes the viewer's script (#48).
+async function handleJsonViewerToggle (event) {
+  await chrome.storage.local.set({ podkey_json_viewer: event.target.checked === true });
+}
+
 async function loadSidestrSettings () {
   const s = await sidestrSettings.load(chrome.storage.local);
   document.getElementById('sidestrToggle').checked = s.enabled;
@@ -1242,6 +1249,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
   if ('podkey_auto_lock' in changes) {
     document.getElementById('autoLockToggle').checked = changes.podkey_auto_lock.newValue === true;
+  }
+  if ('podkey_json_viewer' in changes) {
+    document.getElementById('jsonViewerToggle').checked = changes.podkey_json_viewer.newValue === true;
   }
   if ('podkey_sidestr' in changes) {
     loadSidestrSettings();

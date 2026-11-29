@@ -162,6 +162,20 @@ Podkey keeps each chain's validated state, so the next spend checks only the
 blocks since; the settings list the chains in use, and **Forget** drops a
 chain's signer and its saved state. Turning spends off forgets every chain.
 
+## View JSON pages (optional)
+
+Off by default. Switch on **View JSON pages** in the popup's settings and a page
+that is a JSON, JSON-LD or JSON Lines response is shown as a collapsible tree
+with a table view, search, type badges and followable `@id` links. A Viewer /
+Raw switch in the corner goes back to the page as the browser showed it.
+
+The viewer is one vendored file (`vendor/json-viewer/json-viewer.js`, pinned in
+`PINS.json`; update with `node scripts/vendor-json-viewer.js`). It is registered
+as a content script only while the setting is on, acts only on JSON pages, and
+makes no network requests: it reads the text the browser already has. It is
+separate from Podkey's signing: it never talks to the key, the worker or the
+bridge.
+
 ## Architecture
 
 ```

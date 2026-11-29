@@ -84,6 +84,15 @@ Podkey's. Podkey runs the verification code it ships with; nothing is
 downloaded and executed. Relays and mirrors are third parties with their own
 policies, and Podkey cannot see or control what they keep.
 
+## Viewing JSON pages (opt-in)
+
+"View JSON pages" is **off by default**. When you switch it on in the popup's
+settings, a page that is a JSON or JSON-LD response is drawn as a readable tree
+by a viewer bundled with Podkey. The viewer works on the text your browser has
+already loaded, on your device. It makes no network request, sends nothing
+anywhere, stores nothing, and has no access to your key. The only thing kept is
+the setting itself (on or off), in local storage.
+
 ## Permissions, and why they are needed
 
 - **`storage`**: to keep the encrypted key, your public key, your trusted and

@@ -21,6 +21,7 @@ import {
   removeTrustedOrigin,
   getTrustedOrigins,
   getAutoSign,
+  getJsonViewer,
   getDisabledOrigins,
   setOriginDisabled,
   hasLegacyPlaintextKey,
@@ -110,7 +111,8 @@ async function useKeypair () {
 // Register the content scripts again with the sites that are switched off excluded.
 async function syncScripts () {
   try {
-    await syncContentScripts(Object.keys(await getDisabledOrigins()));
+    const [disabled, jsonViewer] = await Promise.all([getDisabledOrigins(), getJsonViewer()]);
+    await syncContentScripts(Object.keys(disabled), { jsonViewer });
   } catch (e) {
     console.error('[Podkey] Could not update content scripts:', e);
   }
@@ -146,7 +148,7 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
     disarmIdleTimer();
     denyAllPending();
   }
-  if (area === 'local' && 'podkey_disabled_origins' in changes) syncScripts();
+  if (area === 'local' && ('podkey_disabled_origins' in changes || 'podkey_json_viewer' in changes)) syncScripts();
   // switching auto-lock on starts the timer for a key that is already unlocked; off stops it
   if (area === 'local' && AUTO_LOCK_KEY in changes) {
     getKeypair().then((kp) => (kp ? armIdleTimer() : disarmIdleTimer())).catch(() => {});

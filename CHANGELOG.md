@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **View JSON pages (off by default).** A setting in the popup shows JSON and
+  JSON-LD pages as a readable tree, with a table view, search, type badges and
+  followable `@id` links, and a Viewer / Raw switch. It is the viewer from
+  [solid-panes](https://solid-panes.github.io/json/), vendored as one pinned
+  file (`vendor/json-viewer/`, checked against `PINS.json` by the tests). With
+  the setting off its script is not registered, so its code runs on no page.
+  It needs no new permission, reads no storage, makes no network request, and
+  is left out of a site Podkey is switched off for. (#48)
+
 ## [0.0.14] - 2026-11-29
 
 ### Changed
