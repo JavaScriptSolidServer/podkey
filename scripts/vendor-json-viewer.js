@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 const PIN = {
   name: 'json-viewer',
   repo: 'https://github.com/solid-panes/json',
-  commit: '4b7162a52b314cf4502db1129ecb81b88068cacf',
+  commit: '44c440eb8e137451a460f34372751dd1a3d80a68',
   files: ['json-viewer.js']
 };
 

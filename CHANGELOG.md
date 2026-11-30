@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **"Open in SolidOS" in the JSON viewer.** A small link beside the Viewer / Raw
+  switch opens the same address in the SolidOS data browser, where panes can
+  show it. For a JSON-LD document that is about one thing (its main entity, or
+  a `#me` or `#this`), the link names that thing rather than the document, so
+  SolidOS opens the matching pane. It is only a link: nothing is requested
+  unless you click it. (#50)
+
+### Changed
+
+- Bundled JSON viewer updated to 0.0.2 (`vendor/json-viewer/`, `PINS.json`).
+
 ## [0.0.15] - 2026-11-29
 
 ### Added

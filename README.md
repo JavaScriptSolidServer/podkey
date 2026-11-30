@@ -167,12 +167,16 @@ chain's signer and its saved state. Turning spends off forgets every chain.
 Off by default. Switch on **View JSON pages** in the popup's settings and a page
 that is a JSON, JSON-LD or JSON Lines response is shown as a collapsible tree
 with a table view, search, type badges and followable `@id` links. A Viewer /
-Raw switch in the corner goes back to the page as the browser showed it.
+Raw switch in the corner goes back to the page as the browser showed it. Beside
+it, **Open in SolidOS** opens the same address in the SolidOS data browser, for
+a view with panes; a JSON-LD document about one thing (its main entity, `#me`
+or `#this`) is opened on that thing.
 
 The viewer is one vendored file (`vendor/json-viewer/json-viewer.js`, pinned in
 `PINS.json`; update with `node scripts/vendor-json-viewer.js`). It is registered
 as a content script only while the setting is on, acts only on JSON pages, and
-makes no network requests: it reads the text the browser already has. It is
+makes no network requests: it reads the text the browser already has (the
+SolidOS link is an ordinary link, followed only if you click it). It is
 separate from Podkey's signing: it never talks to the key, the worker or the
 bridge.
 
