@@ -93,6 +93,11 @@ already loaded, on your device. It makes no network request, sends nothing
 anywhere, stores nothing, and has no access to your key. The only thing kept is
 the setting itself (on or off), in local storage.
 
+The viewer shows an "Open in SolidOS" link. It is an ordinary link: nothing
+happens unless you click it. If you do, a new tab opens the SolidOS data
+browser at solidos.org with the address of the page you were viewing, so that
+site sees that address, as any site you open a link to would.
+
 ## Permissions, and why they are needed
 
 - **`storage`**: to keep the encrypted key, your public key, your trusted and

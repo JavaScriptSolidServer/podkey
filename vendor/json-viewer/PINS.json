@@ -4,9 +4,9 @@
     {
       "name": "json-viewer",
       "repo": "https://github.com/solid-panes/json",
-      "commit": "4b7162a52b314cf4502db1129ecb81b88068cacf",
+      "commit": "44c440eb8e137451a460f34372751dd1a3d80a68",
       "files": {
-        "json-viewer.js": "96c264366a36268a8668b183ad14641bcf82fb9015aa947cf84d7e6b2972c0d6"
+        "json-viewer.js": "aa066aab7b00db3a4b0c14945043e1728379259b692f11070b19b3e25e0f9e1c"
       }
     }
   ]

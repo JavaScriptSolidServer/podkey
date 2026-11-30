@@ -66,7 +66,7 @@ describe('src/json-viewer-start.js', () => {
     const sandbox = { SolidJsonViewer: { start: (o) => { calls.push(o); return true; } } };
     sandbox.globalThis = sandbox;
     vm.runInNewContext(src, sandbox);
-    assert.equal(JSON.stringify(calls), JSON.stringify([{ enabled: true }])); // made in another context, so compared as text
+    assert.equal(JSON.stringify(calls), JSON.stringify([{ enabled: true, solidosLink: true }])); // made in another context, so compared as text
   });
 
   it('does not throw where the viewer is absent', () => {
