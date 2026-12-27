@@ -78,6 +78,9 @@ export const selfChosenName = (name) => {
   return n ? `Calls itself “${n}” (self-chosen, not checked)` : null;
 };
 
+/** The line under the chain's id in the spend window: which network the chain sits beside, from the parent table's own label. */
+export const networkLine = (parent) => (parent.mainnet ? parent.label : `Test coins · ${parent.label}`);
+
 /**
  * Whether an announcement's claimed tip is backed by a header Podkey read
  * itself: the mirror must have reached that height and its header there must be

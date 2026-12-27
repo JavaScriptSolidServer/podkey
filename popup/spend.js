@@ -116,7 +116,7 @@ function render ({ req, opened, reviewed, pinned, lib }) {
   $('review').hidden = false;
 
   $('chainId').textContent = ex.chain.id;
-  $('network').textContent = parent.mainnet ? parent.label : `Test coins · ${parent.label}`;
+  $('network').textContent = core.networkLine(parent);
   const blocks = ex.tip().height + 1;
   const resumed = opened.fromCache;
   $('chainCheck').textContent = resumed == null

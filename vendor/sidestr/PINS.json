@@ -43,13 +43,14 @@
         "siding/lib/overlays/evm.mjs": "59947b6681033f4bab2ec0500bd0ae2ab789f0bde261f31c1abb279d6dd36119",
         "siding/lib/overlays/index.mjs": "58cccd190238b349c6f7815aefe1e2c4a337e8e770b060e06710824e8700f834",
         "siding/lib/overlays/pool.mjs": "c86584bac7f4ff9c6af41f76dd6abd52c0a9e49bce23c9a5df218729377a0f04",
-        "siding/lib/parents.mjs": "a5e697a61e25c32a0df66def2809bac284247c777d5fa32647c08cfd249548ca",
+        "siding/lib/parents.mjs": "7bd4a4fe227098668b9109629fc513014fc487c0cd77971524d8dfa82932194c",
         "siding/lib/records.mjs": "d314c419637122c450e3b3f1980d58c2837ed5e6b3b0e5d9b1751371ae3f2c51",
         "siding/lib/txsign.mjs": "5f2af06056e30e6c0997c917ba05bfcce305b947a80df1c242a6b04931039875",
         "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
       },
       "patched": {
-        "siding/lib/overlays/evm.mjs": "stub: the EVM rule imports ethereumjs from the network at start"
+        "siding/lib/overlays/evm.mjs": "stub: the EVM rule imports ethereumjs from the network at start",
+        "siding/lib/parents.mjs": "adds the tbtc5 row (Bitcoin testnet5, BIP 95), which upstream's table does not carry yet"
       }
     },
     {
