@@ -2,7 +2,7 @@
 
 > Browser extension for **did:nostr** and **Solid** authentication
 
-[![Version](https://img.shields.io/badge/version-0.0.15-blue.svg)](https://github.com/JavaScriptSolidServer/podkey/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess)
+[![Version](https://img.shields.io/badge/version-0.0.16-blue.svg)](https://github.com/JavaScriptSolidServer/podkey/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush+is%3Asuccess)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green.svg)](LICENSE)
 [![NIP-07](https://img.shields.io/badge/NIP--07-compatible-purple.svg)](https://github.com/nostr-protocol/nips/blob/master/07.md)
 [![Test Page](https://img.shields.io/badge/test--page-live-brightgreen)](https://javascriptsolidserver.github.io/podkey/test-page/)
@@ -153,6 +153,16 @@ destroys. It asks every time, whatever else the site is trusted for, and signs
 only after you confirm. It takes chains beside test networks only for now, and
 remembers each chain's signer on the first spend so that a different signer
 announcing the same id is refused.
+
+The parents it knows are those in sidestr's own table, vendored with the engine
+(`vendor/sidestr/`, written by `scripts/vendor-sidestr.js`): Bitcoin testnet4
+(`tbtc4`), BLAKE2b testnet4 (`txbt4`) and, for now only in Podkey's copy of
+that table, Bitcoin testnet5 (`tbtc5`, [BIP 95](https://github.com/bitcoin/bips/blob/master/bip-0095.md)).
+A chain beside any other parent is answered with `code: 'unsupported'`. The
+script makes three recorded changes to what it vendors, each listed in
+`vendor/sidestr/PINS.json`: the explorer loads its engine from the vendored
+files, the EVM rule is a stub that refuses, and the parent table gains the
+testnet5 row until sidestr's carries it.
 
 Sidechain spends are **off until you turn them on** in Podkey's settings; until
 then a site that asks is answered with `code: 'unsupported'` and no window

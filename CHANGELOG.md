@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-12-27
+
 ### Added
+
+- **Spends on chains beside Bitcoin testnet5.** Podkey refused every spend on
+  `sidestr:dream` as `unsupported`, because that chain sits beside Bitcoin
+  testnet5 ([BIP 95](https://github.com/bitcoin/bips/blob/master/bip-0095.md),
+  parent `tbtc5`) and the vendored sidestr parent table had no such row. The
+  vendored `siding/lib/parents.mjs` now carries it: `tbtc5`, `btc:testnet5`,
+  the stock header family, SHA-256d, test-network encodings, and the genesis
+  hash BIP 95 gives. The spend window shows such a chain as "Test coins ·
+  Bitcoin testnet5". This is a recorded departure from sidestr's table (the
+  third patch in `scripts/vendor-sidestr.js`, noted in
+  `vendor/sidestr/PINS.json`) and lasts only until sidestr/spec carries
+  testnet5 itself: the script then stops with an error so the patch is dropped
+  rather than doubled. No pin moved, and no other vendored file changed. The
+  tests replay `sidestr:dream`'s first 321 blocks offline through the spend
+  window's own code and read its DREAM asset from them.
 
 - **"Open in SolidOS" in the JSON viewer.** A small link beside the Viewer / Raw
   switch opens the same address in the SolidOS data browser, where panes can

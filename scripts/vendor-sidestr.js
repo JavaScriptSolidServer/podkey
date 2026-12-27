@@ -11,12 +11,16 @@
  *   sidestr/spec             siding/lib: parents, overlays, records, signing
  *   sidestr/explorer         explorer.mjs: reads and validates a chain
  *
- * Two patches, both recorded in vendor/sidestr/PINS.json:
+ * Three patches, all recorded in vendor/sidestr/PINS.json:
  *   - explorer.mjs: its default engine locations point at the vendored copies
  *     instead of jsdelivr, so nothing is ever imported from the network;
  *   - siding/lib/overlays/evm.mjs: replaced by a stub, because the EVM rule
  *     imports ethereumjs from jsdelivr when it starts. A chain that names the
- *     rule is refused as `unsupported` until the rule is vendored too.
+ *     rule is refused as `unsupported` until the rule is vendored too;
+ *   - siding/lib/parents.mjs: gains the `tbtc5` row (Bitcoin testnet5, BIP 95),
+ *     which upstream's table does not carry yet, so a chain beside testnet5 is
+ *     not refused as `unsupported`. A departure from upstream: the patch
+ *     throws once upstream names testnet5 itself, and is then dropped.
  *
  * PINS.json records a SHA-256 per file; test/sidestr-vendor.test.js checks
  * the tree against it. Run: `node scripts/vendor-sidestr.js` (needs git), optionally with
@@ -74,6 +78,14 @@ export function evmOverlay (chain) {
 }
 `;
 
+// Bitcoin testnet5 (BIP 95) as a parent, in the form of upstream's own rows. The genesis hash is
+// the one BIP 95 gives; testnet5 keeps testnet4's key and address encodings, so `mainnet: false`.
+// It goes in as the last live row, above the reserved ones.
+const TBTC5_BEFORE = "  ltc:   { network: null, label: 'Litecoin mainnet', family: 'stock', pow: 'scrypt',   mainnet: true, reserved: true },\n";
+const TBTC5_ROW = `  tbtc5: { network: 'btc:testnet5',         label: 'Bitcoin testnet5',         family: 'stock',   pow: 'sha256d', mainnet: false, // Podkey: not in upstream's table yet
+           genesis: '00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497' },
+`;
+
 // relative module specifiers a file imports: static `from '…'` and `import('…')` with a literal
 const importsOf = (src) => [...src.matchAll(/(?:from\s*|import\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g)].map((m) => m[1]);
 
@@ -106,7 +118,8 @@ function closure (repo, entries) {
   return [...seen].sort();
 }
 
-function patch (pin, file, text) {
+// exported for test/sidestr-vendor.test.js, which checks each guard
+export function patch (pin, file, text) {
   if (pin.name === 'explorer' && file === 'explorer.mjs') {
     const cdn = "export const CDN = 'https://cdn.jsdelivr.net/gh/bitcoin-desktop/schema@v0.0.27';";
     const side = /export const SIDESTR = 'https:\/\/cdn\.jsdelivr\.net\/gh\/sidestr\/spec@[0-9a-f]{40}\/siding\/lib';/;
@@ -121,6 +134,11 @@ function patch (pin, file, text) {
   if (pin.name === 'spec' && file === 'siding/lib/overlays/evm.mjs') {
     if (!/export function evmOverlay\(/.test(text)) throw new Error('evm.mjs: evmOverlay moved; review the stub');
     return { text: EVM_STUB, note: 'stub: the EVM rule imports ethereumjs from the network at start' };
+  }
+  if (pin.name === 'spec' && file === 'siding/lib/parents.mjs') {
+    if (/tbtc5|testnet5/.test(text)) throw new Error('parents.mjs: upstream names testnet5 itself now; drop the tbtc5 patch');
+    if (text.split(TBTC5_BEFORE).length !== 2) throw new Error('parents.mjs: the parent table moved; review the tbtc5 patch');
+    return { text: text.replace(TBTC5_BEFORE, TBTC5_ROW + TBTC5_BEFORE), note: 'adds the tbtc5 row (Bitcoin testnet5, BIP 95), which upstream\'s table does not carry yet' };
   }
   return { text, note: null };
 }
